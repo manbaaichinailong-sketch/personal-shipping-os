@@ -1,0 +1,20 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "shipping-career-mcp-free-v1",
+	"compatibility_date": "2026-06-11",
+	"compatibility_flags": [
+		"nodejs_compat"
+	],
+	"main": "src/server.ts",
+"triggers": {
+        "crons": [
+                "0 12 * * 1-5"
+        ]
+},
+"d1_databases": [		{
+			"binding": "shipping_career_history",
+			"database_name": "shipping-career-history",
+			"database_id": "e19bd7b2-c847-4fff-b2cd-f58e3f4f41b1"
+		}
+	]
+}

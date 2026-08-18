@@ -1,0 +1,40 @@
+﻿node_modules/
+.wrangler/
+
+.env
+.env.*
+.dev.vars
+
+*.log
+
+.DS_Store
+Thumbs.db
+
+# Database backups / generated import chunks
+shipping-career-history-backup.sql
+whut_import_chunks_v024/
+whut_import_chunks_v024_10/
+
+# Old generated scoring outputs
+whut_job_candidates_v01.csv
+whut_job_candidates_v01.json
+whut_job_candidates_v02_scored.csv
+whut_job_candidates_v02_scored.json
+whut_job_candidates_v021_scored.csv
+whut_job_candidates_v021_scored.json
+whut_job_candidates_v022_scored.csv
+whut_job_candidates_v022_scored.json
+whut_job_candidates_v023_scored.csv
+whut_job_candidates_v023_scored.json
+
+# Temporary API/test outputs
+jobfair-detail-test.json
+jobfair-list-response.json
+jobfair-list-test.json
+tools-call.json
+tools-list.json
+
+# Local source backups
+src/*.bak
+src/*backup
+src/*-backup
