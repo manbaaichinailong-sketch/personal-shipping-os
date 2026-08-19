@@ -5,7 +5,7 @@
   "compatibility_flags": [
     "nodejs_compat"
   ],
-  "main": "src/server_v21.ts",
+  "main": "src/server_v22.ts",
   "d1_databases": [
     {
       "binding": "shipping_career_history",
