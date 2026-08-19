@@ -1,160 +1,241 @@
+# Personal Shipping OS
 
-# Shipping Career Decision MCP — Free V1
+一个面向个人航运职业决策的研究型系统。当前重点不是对预设职业方向做统一加权打分，而是先判断外部现实与分市场周期，再生成值得关注的机会节点与岗位族，最后用招聘证据和个人匹配做进入性验证。
 
-一个零付费数据订阅的航运职业决策 MCP 原型，目标是让 ChatGPT/其他 MCP 客户端可以：
+## 核心决策链
 
-1. 自动读取免费的公开宏观数据；
-2. 读取历史序列做周期对比；
-3. 对三个职业主方向做统一评分；
-4. 缺失数据时降低 coverage / confidence，而不是把缺失数据当成 0；
-5. 未来直接扩展 BDI/SCFI/Clarksons/招聘数据等来源。
+```text
+事实与数据
+→ 时代 / 宏观背景
+→ Global Shipping Structural Regime
+→ 分市场周期（Dry Bulk / Container / Tanker / Gas / Shipbuilding）
+→ 周期位置与证据置信度
+→ 历史转移机制 / 前瞻情景
+→ Opportunity Nodes
+→ Role Families
+→ 招聘市场验证
+→ 岗位基本面 / 平台资源
+→ Personal Fit / 可进入性
+→ 最终决策
+```
 
-## 三个方向
+### 关键原则
 
-- 大型船东：航运 / 航次运营
-- 大型船厂：船舶经营 / 项目管理
-- 大型港口：船舶计划 / 生产运营
-
-## 当前工具
-
-### `get_free_macro_snapshot`
-自动读取 World Bank 免费公开 API，形成宏观底座。
-
-### `get_world_bank_indicator`
-读取某个 World Bank 指标的最新公开值。
-
-示例指标：
-- `NY.GDP.MKTP.KD.ZG`：GDP growth (annual %)
-- `NV.IND.TOTL.KD.ZG`：Industry value added growth
-- `NE.TRD.GNFS.ZS`：Trade (% of GDP)
-
-### `get_world_bank_history`
-读取 3—30 年历史数据，用来做周期比较。
-
-### `get_metric_guide`
-返回职业评分需要监测的全部指标。
-
-### `score_three_career_paths`
-把最新数据归一化为 `[-1, 1]` 后评分。
-
-**注意：** 这个评分不是“录取概率”或“收益率预测”，而是决策辅助评分。
-
-### `demo_score`
-只用于确认服务器和 MCP 调用工作正常。里面的数据不是实时事实。
+1. **外部现实先于个人偏好。** Personal Fit 不能用来证明某个行业或岗位本身值得进入。
+2. **周期位置必须由数据判断。** 缺少关键供需、Orderbook、deliveries、demolition、ton-mile 或有效运力数据时，降低 confidence 或返回 `UNKNOWN`。
+3. **不同分市场独立判断。** 不用 BDI 代表整个航运行业，也不把干散货、集装箱、油轮、气体船和造船简单混成一个周期。
+4. **不同口径不强行合并。** DWT / TEU / CGT / vessel-count 以及不同 denominator 的 Orderbook/Fleet 比例保持分离。
+5. **Observed / Forecast / Scenario 分层。** 预测、情景和已观测事实不能互相冒充。
+6. **招聘数据是验证层，不是起点。** 先由周期和机会模型生成岗位族，再去招聘市场验证真实需求。
+7. **Personal Fit 是下游约束。** 用于回答“好岗位但难进入”与“容易进入但岗位一般”的差异，而不是一开始决定研究什么岗位。
 
 ---
 
-# 0 元部署：Cloudflare Workers
+## 当前系统结构
 
-Cloudflare 官方当前推荐新建无状态 MCP Server 时使用 `createMcpHandler()` + Streamable HTTP。
+### 1. Historical Data Layer
 
-## 1. 准备
+D1 中已维护多类历史数据：
 
-需要：
-- 一个免费 Cloudflare 账号
-- Node.js
-- npm
+- `market_history`
+- `merchant_fleet_history`
+- `seaborne_trade_history`
+- `shipbuilding_history`
+- `ship_recycling_history`
+- `container_port_throughput_history`
+- `liner_connectivity_history`
 
-## 2. 安装依赖
+用途：长期结构、历史周期对照和数据一致性检查。
 
-在本目录运行：
+### 2. Cycle Evidence Database
+
+核心文件：
+
+```text
+p0_shipping_cycle_evidence_v3.sql
+```
+
+当前 Evidence DB 保存：
+
+- source / source tier
+- segment / subsegment
+- metric
+- value / range / qualifier
+- unit / basis
+- observation date / period
+- observed / estimate / forecast / scenario
+- canonical status
+- freshness
+- confidence
+
+目标不是“多收数字”，而是保留每个结论的证据边界。
+
+### 3. Canonical Metric Layer
+
+核心文件：
+
+```text
+canonical_metric_layer_v01.sql
+```
+
+主要视图：
+
+```text
+v_cycle_evidence_classified
+v_cycle_metric_canonical
+v_cycle_metric_cross_validation
+v_cycle_metric_scenarios
+v_cycle_metric_forecasts
+v_cycle_metric_stale
+v_cycle_metric_quality_summary
+v_cycle_metric_basis_conflicts
+```
+
+Canonical 选择按：
+
+```text
+segment + subsegment + metric + unit + basis
+```
+
+分区，防止不同口径直接竞争或平均。
+
+### 4. Segment Cycle Engine
+
+现役基线：
+
+```text
+segment_cycle_engine_v011_patch.sql
+```
+
+V0.1.1 已能输出：
+
+- cycle position
+- confidence
+- position basis
+- orderbook qualifier / basis
+- rationale
+
+但 V0.1.1 仍包含规则硬编码，尤其 Container 的 `MIXED` 还不是由完整 block-state 组合自动推导。
+
+正在迁移到：
+
+```text
+segment_cycle_engine_v02.sql
+```
+
+V0.2 目标：
+
+```text
+Demand Block
++ Nominal Supply Block
++ Effective Supply Block
++ Market Confirmation Block
+→ State Machine
+→ TIGHTENING / BALANCED / LOOSENING / MIXED / UNKNOWN
+```
+
+### 5. Recruitment Intelligence
+
+核心 schema：
+
+```text
+career_job_schema_v03.sql
+```
+
+主要表：
+
+```text
+career_employers
+career_job_postings
+career_job_snapshots
+career_campus_events
+career_collection_runs
+```
+
+WHUT 数据用于回答：
+
+- 某岗位族是否真实招聘
+- 哪些公司出现过
+- 是否在校招平台 / 双选会名单中出现
+- 城市、薪资、学历和岗位数量如何
+- 后续是否能形成时间序列
+
+**注意：** `personal_fit_score` 与旧版 `recommendation` 当前保留用于兼容历史数据，但不应再作为上游机会生成器。
+
+---
+
+## Legacy 说明
+
+以下逻辑属于早期原型，不再作为主决策链：
+
+```text
+score_three_career_paths
+demo_score
+PATHS / 三方向统一权重评分
+```
+
+它们曾用于验证 MCP 与数据接口是否能工作，但把“行业基本面、招聘、个人匹配”放进同一个分数，会破坏当前的因果顺序。
+
+旧 `src/server.ts` 目前仍保留这些接口，因此仓库正在进行 V2 主服务迁移。迁移完成前，不应把 `score_three_career_paths` 的结果视为 Personal Shipping OS 的最终职业判断。
+
+---
+
+## 推荐开发顺序
+
+```text
+P0  Segment Cycle Engine V0.2
+    ↓
+P1  MCP 接入 Cycle Evidence / Canonical / Cycle State
+    ↓
+P2  Historical Transition / Opportunity Node Layer
+    ↓
+P3  Role Family → Recruitment Validation
+    ↓
+P4  Personal Fit / Platform / Entry Difficulty
+    ↓
+P5  Shipbuilding 独立周期与机会模块
+```
+
+Tanker / Gas 数据可继续保存，但在当前个人岸基职业主线中暂不作为最高优先级开发对象。
+
+---
+
+## 技术栈
+
+- TypeScript
+- Cloudflare Workers
+- Cloudflare D1
+- MCP
+- PowerShell 数据采集 / 导入脚本
+- SQLite / SQL views
+
+### 开发
 
 ```bash
 npm install
-```
-
-## 3. 本地测试
-
-```bash
 npm run dev
 ```
 
-终端会显示本地地址，例如：
-
-```text
-http://localhost:8787
-```
-
-MCP 地址就是：
-
-```text
-http://localhost:8787/mcp
-```
-
-可用 MCP Inspector 测试：
-
-```bash
-npx @modelcontextprotocol/inspector@latest
-```
-
-然后连接 `http://localhost:8787/mcp`，执行 `List Tools`。
-
-## 4. 登录 Cloudflare
-
-```bash
-npx wrangler login
-```
-
-浏览器授权即可。
-
-## 5. 免费部署
+### 部署
 
 ```bash
 npm run deploy
 ```
 
-部署完成后得到类似：
+Worker 配置见：
 
 ```text
-https://shipping-career-mcp-free-v1.<你的子域>.workers.dev
-```
-
-你的 MCP URL：
-
-```text
-https://shipping-career-mcp-free-v1.<你的子域>.workers.dev/mcp
+wrangler.jsonc
 ```
 
 ---
 
-# 接入 ChatGPT
+## 当前项目状态
 
-如果你的 ChatGPT Plus 网页端已经开放 **Developer mode / 自定义 MCP**，把上面的 `/mcp` URL 添加进去。
+当前项目已经不是最初的 “Free V1 三岗位评分 demo”。
 
-如果当前账号界面还没开放，也不用改代码：
-- 先用 MCP Inspector 验证；
-- 服务器照样免费运行；
-- 后续账号开放后直接填 URL。
+更准确的定位是：
 
----
+> **Personal Shipping OS — 一个以航运周期证据、机会传导和招聘验证为核心的个人职业决策研究系统。**
 
-# V1 的限制
-
-免费版目前**不会伪装成拥有这些付费数据**：
-
-- Clarksons SIN / World Fleet Register
-- Baltic Exchange 的部分授权指数数据
-- 高精度船型级 Fleet / Orderbook
-- 完整招聘市场数据库
-
-这些后面通过 provider/tool 插件扩展即可。
-
-V1 主要验证：
-- 数据接口能否持续访问
-- MCP 能否稳定连接
-- 三岗位评分逻辑是否好用
-- 哪些免费数据真的值得长期保留
-
----
-
-# 下一版建议
-
-Free V1.1 优先增加：
-1. 中国交通运输部港口月度数据抓取
-2. 中国造船行业官方月/季度数据
-3. UNCTAD 海运贸易/班轮连接度数据
-4. 招聘岗位统计（只用公开页面/用户提供来源）
-5. 指标自动归一化与历史分位数
-6. 3—5年基准/乐观/悲观情景评分
-
-这样才会从“能连接”升级成真正可持续更新的职业决策系统。
+当前最重要的工程任务不是继续增加岗位权重，而是让 MCP 主服务完全切换到新决策链，并保证每个周期结论都能追溯到 Evidence → Canonical Metric → Block State → Cycle Position。
