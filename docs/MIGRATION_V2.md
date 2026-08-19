@@ -61,7 +61,7 @@ Container -> likely MIXED / MEDIUM_HIGH
 
 ## Step 2 — 独立测试 V2 MCP
 
-V2 测试配置：
+### 本地开发配置
 
 ```text
 wrangler.v2.jsonc
@@ -73,13 +73,36 @@ wrangler.v2.jsonc
 npx wrangler dev --config wrangler.v2.jsonc
 ```
 
+该配置使用远程 D1 binding。2026-08-19 实测中，本地 Worker 已能建立 remote binding，但 Miniflare → remote D1 代理层出现 `D1_ERROR: Failed to parse body as JSON`。该问题不作为 Cycle Engine / MCP 业务逻辑失败处理，而是改用独立云端 Alpha Worker 做端到端验证。
+
+### 云端 Alpha 验证配置
+
+```text
+wrangler.v2.deploy.jsonc
+```
+
+部署：
+
+```powershell
+npx wrangler deploy --config wrangler.v2.deploy.jsonc
+```
+
+当前独立测试 Worker：
+
+```text
+personal-shipping-os-v2-alpha
+https://personal-shipping-os-v2-alpha.manba-shipping.workers.dev
+```
+
+该 Worker 与正式 V1 入口隔离，直接绑定现有 `shipping-career-history` D1。
+
 不要先修改正式 `wrangler.jsonc`。
 
 ---
 
 ## Step 3 — 测试工具
 
-优先测试：
+核心回归工具：
 
 ```text
 get_system_status
@@ -105,25 +128,118 @@ validate_recruitment_market
 
 ---
 
-## Step 4 — 回归检查
+## Step 4 — 2026-08-19 V2 Alpha 验收结果
 
-至少检查：
+### 1. `get_system_status` — PASS
 
-1. Dry Bulk 的 `demand_state / nominal_supply_state / effective_supply_state` 是否符合当前证据；
-2. Container 的 `MIXED` 是否来自真实 block 冲突，而不是 evidence count；
-3. basis conflict 仍保留 11% vs 13.4% 等不同口径；
-4. Tanker / Gas 在证据不足时继续 `UNKNOWN`；
-5. 招聘验证不再因为 Personal Fit 高而把某岗位升级成行业机会。
+云端返回：
+
+```text
+active_cycle_summary_view = v_segment_cycle_summary_v02
+cycle_engine_status = V0.2 available
+```
+
+核心 Evidence / Canonical / Cycle / Recruitment 表与视图均可被云端 MCP 识别。
+
+### 2. `get_segment_cycle_state` — PASS
+
+当前回归结果：
+
+```text
+Dry Bulk        TIGHTENING / MEDIUM
+Container       MIXED / MEDIUM_HIGH
+Crude Tanker    UNKNOWN / LOW
+Product Tanker  UNKNOWN / LOW
+LNG Carrier     UNKNOWN / LOW
+LPG             UNKNOWN / LOW
+```
+
+Dry Bulk 的 `MEDIUM` 置信度保持受 scenario 证据限制；Container 的 `MIXED` 来自 Demand / Nominal Supply / Effective Supply block 冲突，而不是 evidence count。
+
+### 3. `get_segment_cycle_evidence` — PASS
+
+Dry Bulk 实测返回 15 条 evidence。Observed / scenario、source tier、freshness、basis、canonical role 均保留。
+
+特别保留：
+
+```text
+orderbook_to_fleet_ratio = 11.0%  (vessel-count basis)
+orderbook_to_fleet_ratio = 13.4%  (source-defined ratio; denominator unclear)
+```
+
+两者未被错误平均。
+
+### 4. `get_cycle_metric_quality` — PASS
+
+质量摘要正常返回。Basis conflicts 正确识别：
+
+```text
+Dry Bulk / orderbook_to_fleet_ratio / basis_count = 2
+Crude Tanker / orderbook_to_fleet_ratio / basis_count = 2
+```
+
+Gas 的 stale / effective-supply 缺口、Tanker 的 demand / effective-supply 缺口均被保留，不因 evidence 数量多而自动升级周期结论。
+
+### 5. `validate_recruitment_market` — PASS
+
+用真实 WHUT `target_track = 航运运营/经营`、`job_nature = shore_based` 回归：
+
+```text
+job_count = 12
+employer_count = 6
+school_platform_listed_count = 12
+on_campus_verified_count = 0
+salary_sample_count = 12
+avg_salary_midpoint = 11624.5
+```
+
+`personal_fit_score` 只随结果返回，没有参与上游筛选或 Opportunity 生成。
+
+Windows PowerShell 5.1 对 UTF-8 中文请求/响应存在乱码表现；显式发送 UTF-8 body 后数据库可正确命中 12 条记录。该问题记录为客户端显示/编码问题，不视为 MCP / D1 招聘查询逻辑失败。
+
+### 验收结论
+
+```text
+Personal Shipping OS V2 Alpha core acceptance: PASS
+```
+
+已验证链路：
+
+```text
+GitHub V2 branch
+→ Cloudflare V2 Alpha Worker
+→ Remote D1
+→ Canonical Metric Layer
+→ Segment Cycle Engine V0.2
+→ MCP Cycle / Evidence / Quality / Recruitment tools
+```
+
+本次验收仅证明核心技术链路和当前规则能按设计运行，不证明周期预测准确率或职业建议已形成完整闭环。
 
 ---
 
-## Step 5 — 正式切换
+## Step 5 — 正式切换前仍需保留的边界
 
-只有 V2 MCP 本地/预览测试通过后，才考虑：
+V2 Alpha 核心回归已通过，但当前 **不自动切换 main / 正式 Worker**。
+
+后续战略缺口仍包括：
+
+```text
+Segment Cycle
+→ Opportunity Node / Dividend Transmission
+→ Role Family
+→ Recruitment Validation
+→ Personal Accessibility / Fit
+→ Final Decision
+```
+
+还需要真实岗位回测、招聘连续采集和结果反馈，才能提升职业决策价值。
+
+正式切换时才考虑：
 
 ```text
 src/server_v2.ts -> 正式主服务
-wrangler.v2.jsonc -> 合并进正式 wrangler.jsonc
+wrangler.v2.jsonc / deploy config -> 合并进正式 wrangler.jsonc
 ```
 
 旧 `score_three_career_paths` / `demo_score` / 老 `analyze_dry_bulk_cycle` 建议先标为 Legacy，再决定是否删除。
