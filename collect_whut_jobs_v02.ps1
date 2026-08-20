@@ -90,6 +90,12 @@ function Score-Job($job) {
     }
 }
 
+function Test-DetailEligible($job) {
+    $ext = ([string]$job.exttype).Trim().ToLowerInvariant()
+    if ($ext -eq "fair") { return $false }
+    return $true
+}
+
 function Html-ToText([string]$html) {
     if ([string]::IsNullOrWhiteSpace($html)) { return "" }
     $text = $html
@@ -212,25 +218,49 @@ foreach ($job in $allJobs) {
     $scored = Score-Job $job
     if ($scored.Score -lt $MinScore) { continue }
 
-    $candidateRows.Add([PSCustomObject]@{ Job=$job; Score=$scored.Score; Reason=$scored.Reason })
+    $candidateRows.Add([PSCustomObject]@{
+        Job=$job
+        Score=$scored.Score
+        Reason=$scored.Reason
+        DetailEligible=(Test-DetailEligible $job)
+    })
 }
 
-Write-Host "Candidate jobs before detail enrichment: $($candidateRows.Count)" -ForegroundColor Green
+$eligibleCount = @($candidateRows | Where-Object { $_.DetailEligible }).Count
+$fairSkipped = @($candidateRows | Where-Object { -not $_.DetailEligible }).Count
+
+Write-Host "Relevant candidates: $($candidateRows.Count)" -ForegroundColor Green
+Write-Host "Detail-eligible candidates: $eligibleCount" -ForegroundColor Green
+Write-Host "Fair/special rows kept as summary-only: $fairSkipped" -ForegroundColor Yellow
 Write-Host ""
 
 $results = New-Object System.Collections.Generic.List[object]
 $detailSuccess = 0
 $detailFailed = 0
+$detailSkipped = 0
 $index = 0
 
 foreach ($entry in $candidateRows) {
     $index++
     $job = $entry.Job
     $detailId = [string]$job.id
-    Write-Host "[$index/$($candidateRows.Count)] Detail: $($job.com_id_name) / $($job.work_name)" -ForegroundColor DarkCyan
 
-    $detail = Fetch-Detail $detailId
-    if ($detail.Status -eq "success") { $detailSuccess++ } else { $detailFailed++ }
+    if ($entry.DetailEligible) {
+        Write-Host "[$index/$($candidateRows.Count)] Detail: $($job.com_id_name) / $($job.work_name)" -ForegroundColor DarkCyan
+        $detail = Fetch-Detail $detailId
+        if ($detail.Status -eq "success") { $detailSuccess++ } else { $detailFailed++ }
+    }
+    else {
+        Write-Host "[$index/$($candidateRows.Count)] Summary only (fair): $($job.com_id_name) / $($job.work_name)" -ForegroundColor DarkYellow
+        $detail = [PSCustomObject]@{
+            Status="unsupported_fair_detail"
+            Code=$null
+            Msg="fair row is not sent to /mobile.php/job/detail"
+            Data=$null
+            Raw=""
+        }
+        $detailSkipped++
+    }
 
     $d = $detail.Data
     $jobInfo = if ($null -ne $d -and $null -ne $d.jobInfo) { $d.jobInfo } else { $null }
@@ -295,7 +325,7 @@ foreach ($entry in $candidateRows) {
         detail_raw_payload    = $detail.Raw
     })
 
-    if ($DetailDelayMs -gt 0) { Start-Sleep -Milliseconds $DetailDelayMs }
+    if ($entry.DetailEligible -and $DetailDelayMs -gt 0) { Start-Sleep -Milliseconds $DetailDelayMs }
 }
 
 $sorted = $results | Sort-Object @{Expression="relevance_score";Descending=$true}, @{Expression="publish_time";Descending=$true}
@@ -309,10 +339,12 @@ $sorted | ConvertTo-Json -Depth 20 | Set-Content -Path $jsonPath -Encoding UTF8
 Write-Host ""
 Write-Host "Collector V0.2 complete." -ForegroundColor Green
 Write-Host "Candidates: $($results.Count)"
+Write-Host "Detail eligible: $eligibleCount"
 Write-Host "Detail success: $detailSuccess" -ForegroundColor Green
 Write-Host "Detail failed : $detailFailed" -ForegroundColor $(if ($detailFailed -gt 0) { 'Yellow' } else { 'Green' })
+Write-Host "Detail skipped: $detailSkipped" -ForegroundColor Yellow
 Write-Host "CSV : $csvPath" -ForegroundColor Yellow
 Write-Host "JSON: $jsonPath" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "Top enriched candidates:" -ForegroundColor Cyan
-$sorted | Select-Object -First 20 relevance_score, company, job_title, city, detail_status, major_requirement_evidence, language_requirement_evidence | Format-Table -Wrap -AutoSize
+$sorted | Select-Object -First 20 relevance_score, company, job_title, city, exttype, detail_status, major_requirement_evidence, language_requirement_evidence | Format-Table -Wrap -AutoSize
