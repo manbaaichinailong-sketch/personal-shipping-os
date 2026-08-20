@@ -1,4 +1,4 @@
-param(
+﻿param(
     [int]$Pages = 20,
     [int]$PageSize = 50,
     [int]$MinScore = 4,
