@@ -1,4 +1,4 @@
-﻿node_modules/
+node_modules/
 .wrangler/
 
 .env
@@ -38,3 +38,26 @@ tools-list.json
 src/*.bak
 src/*backup
 src/*-backup
+
+# V2.2.x local D1 exports
+shipping-career-history-*.sql
+
+# V2.2.x local backups
+src/*.bak*
+
+# Local Wrangler configs
+wrangler.*.local.jsonc
+
+# Regression / runtime outputs
+v221-recommend-output*.txt
+status-v221.json
+
+# WHUT generated / raw recruitment data
+whut_job_candidates_*_enriched.csv
+whut_job_candidates_*_enriched.json
+whut_job_detail_*.json
+whut_job_list_item_*.json
+whut_jobs_import_*.sql
+
+# One-off local patch scripts
+patch_v221_*.ps1
