@@ -58,6 +58,7 @@ whut_job_candidates_*_enriched.json
 whut_job_detail_*.json
 whut_job_list_item_*.json
 whut_jobs_import_*.sql
+.whut_jd_autofill/
 
 # One-off local patch scripts
 patch_v221_*.ps1
