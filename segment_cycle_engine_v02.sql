@@ -37,6 +37,19 @@ PRAGMA foreign_keys = ON;
 DROP VIEW IF EXISTS v_segment_cycle_summary_v02;
 DROP VIEW IF EXISTS v_segment_cycle_position_v02;
 DROP VIEW IF EXISTS v_segment_cycle_blocks_v02;
+DROP VIEW IF EXISTS v_segment_cycle_bounds_v02;
+
+-- A bound is not a point estimate. Classify only when every feasible
+-- non-negative ratio lies in the same existing policy bucket.
+CREATE VIEW v_segment_cycle_bounds_v02 AS
+SELECT i.*,
+  CASE WHEN orderbook_qualifier IN ('=', '>', '>=')
+    THEN orderbook_ratio ELSE 0.0 END AS orderbook_lower,
+  CASE WHEN orderbook_qualifier IN ('=', '<', '<=')
+    THEN orderbook_ratio ELSE NULL END AS orderbook_upper,
+  CASE WHEN orderbook_qualifier = '>' THEN 1 ELSE 0 END AS lower_open,
+  CASE WHEN orderbook_qualifier = '<' THEN 1 ELSE 0 END AS upper_open
+FROM segment_cycle_inputs_v01 i;
 
 -- ------------------------------------------------------------
 -- 1. Independent block states
@@ -53,6 +66,7 @@ SELECT
     WHEN i.segment = 'dry_bulk' THEN
       CASE
         WHEN i.demand_low IS NULL OR i.demand_high IS NULL
+          OR i.demand_low > i.demand_high
           THEN 'UNKNOWN'
         WHEN ((i.demand_low + i.demand_high) / 2.0) >= 4.0
           THEN 'STRONG_GROWTH_SCENARIO'
@@ -86,23 +100,41 @@ SELECT
     WHEN i.segment = 'dry_bulk' THEN
       CASE
         WHEN i.orderbook_ratio IS NULL OR i.fleet_growth IS NULL
+          OR i.orderbook_ratio < 0
+          OR i.orderbook_qualifier IS NULL
+          OR i.orderbook_qualifier NOT IN ('=', '<', '<=', '>', '>=')
+          OR (i.orderbook_ratio = 0 AND i.orderbook_qualifier = '<')
           THEN 'UNKNOWN'
-        WHEN i.orderbook_ratio <= 12.0 AND i.fleet_growth <= 3.0
+        WHEN i.orderbook_upper <= 12.0 AND i.fleet_growth <= 3.0
           THEN 'DISCIPLINED'
-        WHEN i.orderbook_ratio <= 18.0 AND i.fleet_growth <= 4.0
+        WHEN i.orderbook_upper <= 18.0 AND i.fleet_growth <= 4.0
+          AND (i.fleet_growth > 3.0 OR i.orderbook_lower > 12.0
+            OR (i.orderbook_lower = 12.0 AND i.lower_open = 1))
           THEN 'MODERATE'
-        ELSE 'EXPANDING'
+        WHEN i.fleet_growth > 4.0 OR i.orderbook_lower > 18.0
+          OR (i.orderbook_lower = 18.0 AND i.lower_open = 1)
+          THEN 'EXPANDING'
+        ELSE 'UNKNOWN'
       END
 
     WHEN i.segment = 'container' THEN
       CASE
         WHEN i.orderbook_ratio IS NULL
+          OR i.orderbook_ratio < 0
+          OR i.orderbook_qualifier IS NULL
+          OR i.orderbook_qualifier NOT IN ('=', '<', '<=', '>', '>=')
+          OR (i.orderbook_ratio = 0 AND i.orderbook_qualifier = '<')
           THEN 'UNKNOWN'
-        WHEN i.orderbook_ratio >= 30.0
+        WHEN i.orderbook_lower >= 30.0
           THEN 'HEAVY_PIPELINE'
-        WHEN i.orderbook_ratio >= 20.0
+        WHEN i.orderbook_lower >= 20.0
+          AND (i.orderbook_upper < 30.0
+            OR (i.orderbook_upper = 30.0 AND i.upper_open = 1))
           THEN 'ELEVATED_PIPELINE'
-        ELSE 'MODERATE_PIPELINE'
+        WHEN i.orderbook_upper < 20.0
+          OR (i.orderbook_upper = 20.0 AND i.upper_open = 1)
+          THEN 'MODERATE_PIPELINE'
+        ELSE 'UNKNOWN'
       END
 
     ELSE 'UNKNOWN'
@@ -115,6 +147,7 @@ SELECT
     WHEN i.segment = 'dry_bulk' THEN
       CASE
         WHEN i.effective_supply_low IS NULL OR i.effective_supply_high IS NULL
+          OR i.effective_supply_low > i.effective_supply_high
           THEN 'UNKNOWN'
         WHEN ((i.effective_supply_low + i.effective_supply_high) / 2.0) <= 2.0
           THEN 'CONSTRAINED_GROWTH_SCENARIO'
@@ -159,6 +192,8 @@ SELECT
       AND i.demand_high IS NOT NULL
       AND i.effective_supply_low IS NOT NULL
       AND i.effective_supply_high IS NOT NULL
+      AND i.demand_low <= i.demand_high
+      AND i.effective_supply_low <= i.effective_supply_high
     THEN
       ((i.demand_low + i.demand_high) / 2.0)
       - ((i.effective_supply_low + i.effective_supply_high) / 2.0)
@@ -192,7 +227,7 @@ SELECT
     CASE WHEN i.freight_snapshot IS NOT NULL THEN 1 ELSE 0 END
   ) AS available_block_count
 
-FROM segment_cycle_inputs_v01 i;
+FROM v_segment_cycle_bounds_v02 i;
 
 -- ------------------------------------------------------------
 -- 2. State machine
@@ -393,15 +428,21 @@ SELECT
   effective_supply_state,
   market_confirmation_state,
 
-  available_block_count,
+  -- Count usable blocks, not merely non-null raw values.
+  (CASE WHEN demand_state <> 'UNKNOWN' THEN 1 ELSE 0 END
+   + CASE WHEN nominal_supply_state <> 'UNKNOWN' THEN 1 ELSE 0 END
+   + CASE WHEN effective_supply_state <> 'UNKNOWN' THEN 1 ELSE 0 END
+   + CASE WHEN market_confirmation_state <> 'UNKNOWN' THEN 1 ELSE 0 END
+  ) AS available_block_count,
   required_block_count,
 
   orderbook_ratio,
-  COALESCE(orderbook_qualifier,'=') AS orderbook_qualifier,
+  orderbook_qualifier,
   orderbook_basis,
   CASE
     WHEN orderbook_ratio IS NULL THEN NULL
-    WHEN COALESCE(orderbook_qualifier,'=') = '='
+    WHEN orderbook_qualifier IS NULL THEN printf('%.1f%% (qualifier unknown)', orderbook_ratio)
+    WHEN orderbook_qualifier = '='
       THEN printf('%.1f%%', orderbook_ratio)
     ELSE COALESCE(orderbook_qualifier,'') || printf('%.1f%%', orderbook_ratio)
   END AS orderbook_display,

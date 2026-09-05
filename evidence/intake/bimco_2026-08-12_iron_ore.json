@@ -1,0 +1,79 @@
+{
+  "schema_version": "psos.evidence-intake.v1",
+  "retrieved_at": "2026-09-05",
+  "collection_method": "interactive_browser_ui",
+  "source": {
+    "publisher": "BIMCO",
+    "title": "China’s iron ore mining cools as imports rise 6% and steel production weakens",
+    "url": "https://www.bimco.org/news-insights/market-analysis/shipping-number-of-the-week/2026/0812-snow/",
+    "published_at": "2026-08-12",
+    "access_scope": "public_summary_only",
+    "full_text_accessed": false,
+    "source_grade": "industry_association_analysis",
+    "underlying_statistics_independently_verified": false
+  },
+  "review": {
+    "status": "STAGED_CONTEXT_ONLY",
+    "automatic_cycle_input_eligible": false,
+    "reasons": [
+      "Public summary only; full methodology requires membership.",
+      "China iron ore flows are a demand proxy, not global ship-demand or ton-mile growth.",
+      "Cannot subtract these values from global fleet growth or infer employer-to-role profit transmission."
+    ]
+  },
+  "records": [
+    {
+      "evidence_id": "bimco_20260812_china_iron_ore_net_import_growth_h1_2026",
+      "segment": "dry_bulk",
+      "cargo": "iron_ore",
+      "geography": "China",
+      "metric": "iron_ore_net_import_growth_yoy",
+      "value": 6,
+      "unit": "percent",
+      "qualifier": "=",
+      "period_start": "2026-01-01",
+      "period_end": "2026-06-30",
+      "comparison_period": "2025-H1",
+      "value_type": "reported_observed",
+      "evidence_role": "CROSS_VALIDATION",
+      "cycle_block": "demand"
+    },
+    {
+      "evidence_id": "bimco_20260812_china_iron_ore_mining_growth_h1_2026",
+      "segment": "dry_bulk",
+      "cargo": "iron_ore",
+      "geography": "China",
+      "metric": "domestic_iron_ore_mining_growth_yoy",
+      "value": -7,
+      "unit": "percent",
+      "qualifier": "=",
+      "period_start": "2026-01-01",
+      "period_end": "2026-06-30",
+      "comparison_period": "2025-H1",
+      "value_type": "reported_observed",
+      "evidence_role": "CROSS_VALIDATION",
+      "cycle_block": "demand"
+    },
+    {
+      "evidence_id": "bimco_20260812_china_iron_ore_net_import_share_h1_2026",
+      "segment": "dry_bulk",
+      "cargo": "iron_ore",
+      "geography": "China",
+      "metric": "net_import_share_of_iron_ore_supply",
+      "value": 57,
+      "unit": "percent",
+      "qualifier": "=",
+      "period_start": "2026-01-01",
+      "period_end": "2026-06-30",
+      "value_type": "reported_observed",
+      "evidence_role": "CROSS_VALIDATION",
+      "cycle_block": "demand"
+    }
+  ],
+  "unknowns": [
+    "Global observed dry-bulk ton-mile growth",
+    "Observed effective vessel supply growth",
+    "Source's iron ore grade and weight comparability methodology",
+    "Latest full dry-bulk supply-demand outlook"
+  ]
+}
