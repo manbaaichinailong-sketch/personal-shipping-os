@@ -1642,7 +1642,7 @@ function createServer(env: any) {
           .min(12)
           .max(120)
           .default(60)
-          .describe("用于比较 BDI 的历史月数，默认60个月")
+          .describe("最新月之前的历史月数，默认60个月")
       }
     },
 
@@ -1665,40 +1665,51 @@ function createServer(env: any) {
 
       const bdiResult = await db
         .prepare(`
-          SELECT value, date
+          SELECT value, date, source
           FROM market_history
           WHERE metric = 'BDI_monthly'
           ORDER BY date DESC
           LIMIT ?
         `)
-        .bind(bdi_months)
+        .bind(bdi_months + 1)
         .all();
 
       const bdiRows = bdiResult.results as any[];
 
       const latestBdi = bdiRows[0] ?? null;
 
-      const bdi12Values = bdiRows
-        .slice(0, 12)
-        .map((r) => Number(r.value));
-
-      const bdi60Values = bdiRows
-        .slice(0, 60)
-        .map((r) => Number(r.value));
-
-      const bdi12Avg = average(bdi12Values);
-      const bdi60Avg = average(bdi60Values);
-
-      const bdiVs12 =
-        latestBdi && bdi12Avg
-          ? ((Number(latestBdi.value) - bdi12Avg) /
-              bdi12Avg) *
-            100
-          : null;
+      const today = new Date().toISOString().slice(0, 10);
+      const valid = (r: any) => {
+        if (!r || !/^\d{4}-\d{2}-\d{2}$/.test(r.date) || r.date > today) return false;
+        const stamp = Date.parse(r.date);
+        return Number.isFinite(stamp) && new Date(stamp).toISOString().startsWith(r.date)
+          && Number.isFinite(r.value) && r.value > 0 && Boolean(r.source?.trim());
+      };
+      const month = (date: string) => Number(date.slice(0,4))*12 + Number(date.slice(5,7));
+      const windowBefore = (size: number): number[] => {
+        const rows = bdiRows.slice(0, size + 1);
+        if (rows.length !== size + 1 ||
+            !rows.every((r,i) => valid(r) && month(rows[0].date) - month(r.date) === i)) return [];
+        return rows.slice(1).map(r => r.value);
+      };
+      const prior12 = windowBefore(12);
+      const prior60 = windowBefore(60);
+      const history = windowBefore(bdi_months);
+      const bdi12Avg = average(prior12);
+      const bdi60Avg = average(prior60);
+      const bdiVs12 = bdi12Avg ? pctChange(latestBdi.value, bdi12Avg) : null;
+      const percentile = history.length ? 100 * history.reduce((sum, v) =>
+        sum + (v < latestBdi.value ? 1 : v === latestBdi.value ? 0.5 : 0), 0) / history.length : null;
+      const bdiStatus = !valid(latestBdi) ? "invalid_or_missing"
+        : month(today) - month(latestBdi.date) > 2 ? "data_stale"
+        : !prior12.length ? "incomplete_window" : "ok";
+      const annual = (rows: any[]) => rows.length === 2 && rows.every(valid)
+        && rows[0].date.slice(5) === rows[1].date.slice(5)
+        && month(rows[0].date) - month(rows[1].date) === 12;
 
       let shortTermStage = "数据不足";
 
-      if (bdiVs12 !== null) {
+      if (bdiStatus === "ok" && bdiVs12 !== null) {
         if (bdiVs12 > 15) {
           shortTermStage = "偏强";
         } else if (bdiVs12 > 5) {
@@ -1719,7 +1730,7 @@ function createServer(env: any) {
 
       const currentFleetResult = await db
         .prepare(`
-          SELECT dwt_thousand AS value, date
+          SELECT dwt_thousand AS value, date, source
           FROM merchant_fleet_history
           WHERE economy = 'World'
             AND ship_type = 'Bulk carriers'
@@ -1732,7 +1743,7 @@ function createServer(env: any) {
         currentFleetResult.results as any[];
 
       const currentFleetGrowth =
-        currentFleetRows.length >= 2
+        annual(currentFleetRows)
           ? pctChange(
               Number(currentFleetRows[0].value),
               Number(currentFleetRows[1].value)
@@ -1745,7 +1756,7 @@ function createServer(env: any) {
 
       const tradeResult = await db
         .prepare(`
-          SELECT metric_tons_thousand AS value, date
+          SELECT metric_tons_thousand AS value, date, source
           FROM seaborne_trade_history
           WHERE economy = 'World'
             AND cargo_type = 'Dry cargo loaded'
@@ -1757,7 +1768,7 @@ function createServer(env: any) {
       const tradeRows = tradeResult.results as any[];
 
       const tradeGrowth =
-        tradeRows.length >= 2
+        annual(tradeRows)
           ? pctChange(
               Number(tradeRows[0].value),
               Number(tradeRows[1].value)
@@ -1777,10 +1788,10 @@ function createServer(env: any) {
 
       let alignedFleetRows: any[] = [];
 
-      if (tradeRows.length >= 2) {
+      if (annual(tradeRows)) {
         const alignedFleetResult = await db
           .prepare(`
-            SELECT dwt_thousand AS value, date
+            SELECT dwt_thousand AS value, date, source
             FROM merchant_fleet_history
             WHERE economy = 'World'
               AND ship_type = 'Bulk carriers'
@@ -1821,7 +1832,7 @@ function createServer(env: any) {
           : undefined;
 
       const alignedFleetGrowth =
-        alignedFleetLatest !== undefined &&
+        annual(alignedFleetRows) && alignedFleetLatest !== undefined &&
         alignedFleetPrevious !== undefined
           ? pctChange(
               alignedFleetLatest,
@@ -1870,7 +1881,7 @@ function createServer(env: any) {
 
       const cdfiResult = await db
         .prepare(`
-          SELECT value, date
+          SELECT value, date, source
           FROM market_history
           WHERE metric = 'CDFI_composite'
           ORDER BY date DESC
@@ -1888,7 +1899,7 @@ function createServer(env: any) {
 
       const buildingResult = await db
         .prepare(`
-          SELECT gross_tonnage AS value, date
+          SELECT gross_tonnage AS value, date, source
           FROM shipbuilding_history
           WHERE economy = 'World'
           ORDER BY date DESC
@@ -1902,7 +1913,7 @@ function createServer(env: any) {
 
       const recyclingResult = await db
         .prepare(`
-          SELECT gross_tonnage AS value, date
+          SELECT gross_tonnage AS value, date, source
           FROM ship_recycling_history
           WHERE economy = 'World'
           ORDER BY date DESC
@@ -1924,23 +1935,25 @@ function createServer(env: any) {
       // 最新实时需求
       // --------------------------------------------------
 
+      const recentBalance = alignedSupplyDemandGap !== null &&
+        month(today) - month(tradeLatestDate) <= 24;
       let overallStage =
         "信号分化，暂不确认全面扩张";
 
       if (
         shortTermStage === "偏强" &&
-        alignedSupplyDemandGap !== null &&
+        recentBalance && alignedSupplyDemandGap !== null &&
         alignedSupplyDemandGap > 0.5
       ) {
         overallStage =
-          "短期偏强，中期同口径供需改善；但前瞻证据不足，暂不确认全面扩张";
+          "短期偏强，同期干货装载量增速高于船队增速；但前瞻证据不足，暂不确认全面扩张";
       } else if (
         shortTermStage === "偏弱" &&
-        alignedSupplyDemandGap !== null &&
+        recentBalance && alignedSupplyDemandGap !== null &&
         alignedSupplyDemandGap < -0.5
       ) {
         overallStage =
-          "短期偏弱，中期供给压力偏高";
+          "短期偏弱，同期船队增速高于干货装载量增速";
       } else if (
         shortTermStage === "偏强"
       ) {
@@ -1953,19 +1966,28 @@ function createServer(env: any) {
       // --------------------------------------------------
 
       const result = {
-        overall_stage: overallStage,
+        analysis_date: today,
+        overall_stage: bdiStatus === "ok" ? overallStage : "BDI 不可用于当前判断，保留历史数据",
+
 
         short_term_market: {
           stage: shortTermStage,
 
           bdi: {
             latest: latestBdi,
+            status: bdiStatus,
+            prior_months_requested: bdi_months,
+            historical_percentile_pct: percentile,
+            baseline: "均值和分位均排除最新月，缺月不补齐。过期数据仅供历史对照。",
+
             average_12m: bdi12Avg,
             average_60m: bdi60Avg,
             vs_12m_average_pct: bdiVs12
           },
 
           cdfi_latest: cdfi,
+          cdfi_status: !valid(cdfi) ? "invalid_or_missing" :
+            Date.parse(today) - Date.parse(cdfi.date) > 14 * 86400000 ? "data_stale" : "ok",
 
           interpretation:
             "这一层反映当前/短期运价景气，不直接代表中长期供需周期。"
@@ -1973,6 +1995,7 @@ function createServer(env: any) {
 
         medium_term_supply_demand: {
           stage: mediumTermStage,
+          eligible_for_current_summary: recentBalance,
 
           comparison_period: {
             from: tradePreviousDate,
@@ -2014,7 +2037,7 @@ function createServer(env: any) {
             alignedSupplyDemandGap,
 
           interpretation:
-            "只有完全相同年份的需求增长和船队增长才进行直接比较。"
+            "同年干货装载量增速减散货船队载重吨增速。装载量是代理指标，无法反映运输距离。"
         },
 
         current_supply_momentum: {
@@ -2028,7 +2051,7 @@ function createServer(env: any) {
             currentFleetGrowth,
 
           interpretation:
-            "这一指标描述当前散货船队扩张速度，不与滞后的2024需求数据直接相减。"
+            "最近两个连续年度的船队增速，不能与错期需求相减。"
         },
 
         forward_supply_risk: {
@@ -2101,11 +2124,11 @@ function createServer(env: any) {
             mediumTermStage,
 
           overall:
-            overallStage
+            bdiStatus === "ok" ? overallStage : "BDI 不可用于当前判断，保留历史数据"
         },
 
         unknowns: [
-          "UNCTAD海运贸易数据目前最新为2024，不能代表2026实时货量。",
+          `干货装载量最新记录为 ${tradeLatestDate ?? "未知"}，不能代表即时货量。`,
           "缺少干散货长期ton-mile，无法完整衡量绕航导致的有效需求。",
           "缺少Bulk carrier Orderbook / Fleet历史与当前序列。",
           "全球shipbuilding和ship_recycling并非散货船专属，只能作为行业资本周期背景。"
@@ -2151,11 +2174,10 @@ function createServer(env: any) {
 
         confidence: {
           short_term:
-            latestBdi ? "medium-high" : "low",
+            bdiStatus === "ok" ? "medium" : "low",
 
           medium_term:
-            tradeGrowth !== null &&
-            alignedFleetGrowth !== null
+            recentBalance
               ? "medium"
               : "low",
 
@@ -2163,7 +2185,7 @@ function createServer(env: any) {
             "low",
 
           overall:
-            "medium"
+            recentBalance && bdiStatus === "ok" ? "medium" : "low"
         }
       };
 
