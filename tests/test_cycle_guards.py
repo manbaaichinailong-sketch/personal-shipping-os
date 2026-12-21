@@ -32,6 +32,32 @@ class CycleGuards(unittest.TestCase):
         self.db.execute(f"INSERT INTO segment_cycle_inputs_v01 ({','.join(data)}) VALUES ({','.join('?' for _ in data)})", list(data.values()))
         return dict(self.db.execute("SELECT * FROM v_segment_cycle_summary_v02").fetchone())
 
+    def test_envelope(self):
+        for low, high, expected in [(1, 5, "MIXED"), (2.5, 4, "TIGHTENING"),
+                                    (0, 1.5, "LOOSENING"), (1.6, 2.4, "BALANCED"),
+                                    (1.5, 2.5, "MIXED")]:
+            row = self.state(demand_low=low, demand_high=high, effective_supply_low=2)
+            self.assertEqual((row["gap_low_pp"], row["gap_high_pp"]), (round(low-2,8), round(high-2,8)))
+            self.assertEqual(row["cycle_position"], expected)
+            if expected == "MIXED":
+                self.assertEqual(row["confidence"], "LOW")
+
+    def test_snapshot(self):
+        for date, status in [("2000-01-01", "STALE"), ("2999-01-01", "FUTURE"), (None, "INVALID")]:
+            row = self.state(refreshed_at=date)
+            self.assertEqual((row["cycle_position"], row["confidence"], row["evidence_gate"]),
+                             ("UNKNOWN", "LOW", "FAIL_SNAPSHOT_"+status))
+
+    def test_type_and_basis(self):
+        for change in [dict(orderbook_basis="TEU capacity basis"), dict(orderbook_basis=None),
+                       dict(demand_high="bad"), dict(fleet_growth="n/a"), dict(orderbook_ratio="bad")]:
+            self.assertEqual(self.state(**change)["cycle_position"], "UNKNOWN")
+
+    def test_container_snapshot_does_not_raise_confidence(self):
+        row = self.state(segment="container", orderbook_basis="TEU capacity basis",
+                         observed_demand_growth=5, route_normalization_impact=-1, freight_snapshot=1300)
+        self.assertEqual((row["cycle_position"], row["confidence"]), ("TIGHTENING", "MEDIUM"))
+
     def test_valid_scenario(self):
         row = self.state()
         self.assertEqual((row["cycle_position"], row["confidence"]), ("TIGHTENING", "MEDIUM"))
@@ -85,16 +111,16 @@ class CycleGuards(unittest.TestCase):
         script = """
 import { readFileSync } from 'node:fs';
 const { generateRoleCandidates } = await import(MODULE_URL);
-const [valid, invalid] = JSON.parse(readFileSync(0, 'utf8'));
+const [valid, invalid, stale, ambiguous] = JSON.parse(readFileSync(0, 'utf8'));
 console.log(JSON.stringify({
   valid: generateRoleCandidates([valid]),
-  invalid: generateRoleCandidates([invalid]),
+  invalid: generateRoleCandidates([invalid, stale, ambiguous]),
   highFit: generateRoleCandidates([{...valid, personal_fit_score:100}]),
   lowFit: generateRoleCandidates([{...valid, personal_fit_score:0}])
 }));
 """.replace("MODULE_URL", json.dumps(module_url))
         result = subprocess.run(["node", "--input-type=module", "-e", script],
-                                input=json.dumps([valid, invalid]), text=True, capture_output=True, check=True)
+                                input=json.dumps([valid, invalid, self.state(refreshed_at="2000-01-01"), self.state(demand_low=1, demand_high=6)]), text=True, capture_output=True, check=True)
         result = json.loads(result.stdout)
         self.assertEqual(len(result["valid"]), 4)
         self.assertEqual(result["invalid"], [])
@@ -103,3 +129,4 @@ console.log(JSON.stringify({
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
