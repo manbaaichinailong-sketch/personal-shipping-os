@@ -43,6 +43,18 @@ DROP VIEW IF EXISTS v_segment_cycle_bounds_v02;
 -- non-negative ratio lies in the same existing policy bucket.
 CREATE VIEW v_segment_cycle_bounds_v02 AS
 SELECT i.*,
+  CASE WHEN typeof(demand_low) IN ('real','integer')
+         AND typeof(demand_high) IN ('real','integer')
+         AND typeof(effective_supply_low) IN ('real','integer')
+         AND typeof(effective_supply_high) IN ('real','integer')
+         AND demand_low BETWEEN -1e308 AND demand_high AND demand_high <= 1e308
+         AND effective_supply_low BETWEEN -1e308 AND effective_supply_high AND effective_supply_high <= 1e308
+       THEN 1 ELSE 0 END AS valid_ranges,
+  -- Materialization age only. Source publication dates require separate checks.
+  CASE WHEN julianday(refreshed_at) IS NULL THEN 'INVALID'
+       WHEN julianday(refreshed_at) > julianday('now') THEN 'FUTURE'
+       WHEN julianday('now') - julianday(refreshed_at) > 45 THEN 'STALE'
+       ELSE 'IN_WINDOW' END AS snapshot_status,
   CASE WHEN orderbook_qualifier IN ('=', '>', '>=')
     THEN orderbook_ratio ELSE 0.0 END AS orderbook_lower,
   CASE WHEN orderbook_qualifier IN ('=', '<', '<=')
@@ -65,7 +77,7 @@ SELECT
   CASE
     WHEN i.segment = 'dry_bulk' THEN
       CASE
-        WHEN i.demand_low IS NULL OR i.demand_high IS NULL
+        WHEN typeof(i.demand_low) NOT IN ('real','integer') OR abs(i.demand_low) > 1e308 OR typeof(i.demand_high) NOT IN ('real','integer') OR abs(i.demand_high) > 1e308
           OR i.demand_low > i.demand_high
           THEN 'UNKNOWN'
         WHEN ((i.demand_low + i.demand_high) / 2.0) >= 4.0
@@ -79,7 +91,7 @@ SELECT
 
     WHEN i.segment = 'container' THEN
       CASE
-        WHEN i.observed_demand_growth IS NULL
+        WHEN typeof(i.observed_demand_growth) NOT IN ('real','integer') OR abs(i.observed_demand_growth) > 1e308
           THEN 'UNKNOWN'
         WHEN i.observed_demand_growth >= 4.0
           THEN 'STRONG_GROWTH_OBSERVED'
@@ -99,7 +111,8 @@ SELECT
   CASE
     WHEN i.segment = 'dry_bulk' THEN
       CASE
-        WHEN i.orderbook_ratio IS NULL OR i.fleet_growth IS NULL
+        WHEN typeof(i.orderbook_ratio) NOT IN ('real','integer') OR abs(i.orderbook_ratio) > 1e308 OR typeof(i.fleet_growth) NOT IN ('real','integer') OR abs(i.fleet_growth) > 1e308
+          OR i.orderbook_basis IS NOT 'vessel-count basis'
           OR i.orderbook_ratio < 0
           OR i.orderbook_qualifier IS NULL
           OR i.orderbook_qualifier NOT IN ('=', '<', '<=', '>', '>=')
@@ -119,7 +132,8 @@ SELECT
 
     WHEN i.segment = 'container' THEN
       CASE
-        WHEN i.orderbook_ratio IS NULL
+        WHEN typeof(i.orderbook_ratio) NOT IN ('real','integer') OR abs(i.orderbook_ratio) > 1e308
+          OR i.orderbook_basis IS NOT 'TEU capacity basis'
           OR i.orderbook_ratio < 0
           OR i.orderbook_qualifier IS NULL
           OR i.orderbook_qualifier NOT IN ('=', '<', '<=', '>', '>=')
@@ -146,7 +160,7 @@ SELECT
   CASE
     WHEN i.segment = 'dry_bulk' THEN
       CASE
-        WHEN i.effective_supply_low IS NULL OR i.effective_supply_high IS NULL
+        WHEN typeof(i.effective_supply_low) NOT IN ('real','integer') OR abs(i.effective_supply_low) > 1e308 OR typeof(i.effective_supply_high) NOT IN ('real','integer') OR abs(i.effective_supply_high) > 1e308
           OR i.effective_supply_low > i.effective_supply_high
           THEN 'UNKNOWN'
         WHEN ((i.effective_supply_low + i.effective_supply_high) / 2.0) <= 2.0
@@ -158,7 +172,7 @@ SELECT
 
     WHEN i.segment = 'container' THEN
       CASE
-        WHEN i.route_normalization_impact IS NULL
+        WHEN typeof(i.route_normalization_impact) NOT IN ('real','integer') OR abs(i.route_normalization_impact) > 1e308
           THEN 'UNKNOWN'
         WHEN i.route_normalization_impact <= -8.0
           THEN 'DISRUPTION_DEPENDENT_TIGHTNESS'
@@ -178,7 +192,7 @@ SELECT
   -- z-score normalization is implemented, this block only records
   -- whether a current market observation exists.
   CASE
-    WHEN i.freight_snapshot IS NOT NULL
+    WHEN typeof(i.freight_snapshot) IN ('real','integer') AND i.freight_snapshot > 0 AND i.freight_snapshot <= 1e308
       THEN 'OBSERVED_UNNORMALIZED'
     ELSE 'UNKNOWN'
   END AS market_confirmation_state,
@@ -186,19 +200,16 @@ SELECT
   -- -------------------------
   -- Comparable core gaps
   -- -------------------------
-  CASE
-    WHEN i.segment = 'dry_bulk'
-      AND i.demand_low IS NOT NULL
-      AND i.demand_high IS NOT NULL
-      AND i.effective_supply_low IS NOT NULL
-      AND i.effective_supply_high IS NOT NULL
-      AND i.demand_low <= i.demand_high
-      AND i.effective_supply_low <= i.effective_supply_high
+  CASE WHEN i.segment = 'dry_bulk' AND i.valid_ranges = 1
     THEN
       ((i.demand_low + i.demand_high) / 2.0)
       - ((i.effective_supply_low + i.effective_supply_high) / 2.0)
     ELSE NULL
   END AS demand_effective_supply_gap_pp,
+  CASE WHEN i.segment='dry_bulk' AND i.valid_ranges=1
+    THEN round(i.demand_low - i.effective_supply_high, 8) END AS gap_low_pp,
+  CASE WHEN i.segment='dry_bulk' AND i.valid_ranges=1
+    THEN round(i.demand_high - i.effective_supply_low, 8) END AS gap_high_pp,
 
   CASE
     WHEN i.segment IN ('dry_bulk','container') THEN 4
@@ -224,7 +235,7 @@ SELECT
       ELSE 0
     END
     +
-    CASE WHEN i.freight_snapshot IS NOT NULL THEN 1 ELSE 0 END
+    CASE WHEN typeof(i.freight_snapshot) IN ('real','integer') AND i.freight_snapshot > 0 AND i.freight_snapshot <= 1e308 THEN 1 ELSE 0 END
   ) AS available_block_count
 
 FROM v_segment_cycle_bounds_v02 i;
@@ -238,6 +249,7 @@ SELECT
   b.*,
 
   CASE
+    WHEN b.snapshot_status <> 'IN_WINDOW' THEN 'UNKNOWN'
     -- ========================================================
     -- DRY BULK
     -- ========================================================
@@ -251,27 +263,15 @@ SELECT
           OR b.effective_supply_state = 'UNKNOWN'
           THEN 'UNKNOWN'
 
-        -- Demand outgrows effective supply and forward nominal supply
-        -- remains disciplined/moderate.
-        WHEN b.demand_effective_supply_gap_pp >= 0.5
-          AND b.nominal_supply_state IN ('DISCIPLINED','MODERATE')
+        -- Require agreement across the entire feasible gap interval.
+        WHEN b.gap_low_pp >= 0.5 AND b.nominal_supply_state IN ('DISCIPLINED','MODERATE')
           THEN 'TIGHTENING'
-
-        -- Effective supply outgrows demand, or forward supply is already
-        -- expanding while the demand/supply gap is not supportive.
-        WHEN b.demand_effective_supply_gap_pp <= -0.5
+        WHEN b.gap_high_pp <= -0.5
+          OR (b.nominal_supply_state='EXPANDING' AND b.gap_high_pp < 0.5)
           THEN 'LOOSENING'
-
-        WHEN b.nominal_supply_state = 'EXPANDING'
-          AND COALESCE(b.demand_effective_supply_gap_pp, 0.0) < 0.5
-          THEN 'LOOSENING'
-
-        -- Near-zero gap with disciplined/moderate pipeline.
-        WHEN b.demand_effective_supply_gap_pp > -0.5
-          AND b.demand_effective_supply_gap_pp < 0.5
+        WHEN b.gap_low_pp > -0.5 AND b.gap_high_pp < 0.5
           AND b.nominal_supply_state IN ('DISCIPLINED','MODERATE')
           THEN 'BALANCED'
-
         ELSE 'MIXED'
       END
 
@@ -328,6 +328,11 @@ SELECT
   -- Confidence
   -- ----------------------------------------------------------
   CASE
+    WHEN b.snapshot_status <> 'IN_WINDOW' THEN 'LOW'
+    WHEN b.segment='dry_bulk' AND (
+      (b.gap_low_pp < 0.5 AND b.gap_high_pp >= 0.5)
+      OR (b.gap_low_pp <= -0.5 AND b.gap_high_pp > -0.5 AND b.nominal_supply_state <> 'EXPANDING')
+    ) THEN 'LOW'
     WHEN b.segment = 'dry_bulk' THEN
       CASE
         WHEN b.demand_state = 'UNKNOWN'
@@ -346,8 +351,6 @@ SELECT
           OR b.nominal_supply_state = 'UNKNOWN'
           OR b.effective_supply_state = 'UNKNOWN'
           THEN 'LOW'
-        WHEN b.market_confirmation_state = 'OBSERVED_UNNORMALIZED'
-          THEN 'MEDIUM_HIGH'
         ELSE 'MEDIUM'
       END
 
@@ -369,6 +372,7 @@ SELECT
   -- Evidence gate status
   -- ----------------------------------------------------------
   CASE
+    WHEN b.snapshot_status <> 'IN_WINDOW' THEN 'FAIL_SNAPSHOT_' || b.snapshot_status
     WHEN b.segment = 'dry_bulk'
       AND b.demand_state <> 'UNKNOWN'
       AND b.nominal_supply_state <> 'UNKNOWN'
@@ -389,6 +393,7 @@ SELECT
   -- ----------------------------------------------------------
   CASE
     WHEN b.segment = 'dry_bulk' THEN
+      CASE WHEN b.gap_low_pp IS NOT NULL THEN printf('Gap envelope [%.3f, %.3f] pp. ',b.gap_low_pp,b.gap_high_pp) ELSE '' END ||
       'Dry Bulk uses a scenario demand block, observed/current nominal-supply evidence and a scenario effective-supply block. '
       || 'Demand state=' || b.demand_state
       || '; nominal supply=' || b.nominal_supply_state
@@ -457,21 +462,10 @@ SELECT
   route_normalization_impact,
   freight_snapshot,
 
-  rationale
+  CASE WHEN snapshot_status <> 'IN_WINDOW' THEN 'Snapshot ' || snapshot_status || '. Direction disabled.'
+       ELSE rationale END AS rationale,
+  gap_low_pp, gap_high_pp, refreshed_at, snapshot_status
 
 FROM v_segment_cycle_position_v02;
 
 -- ------------------------------------------------------------
--- 4. Expected current interpretation after V0.1.1 inputs
--- ------------------------------------------------------------
--- The SQL intentionally does not INSERT a preselected result.
--- Results must be generated from current segment_cycle_inputs_v01.
---
--- Expected with the currently loaded 2026 evidence set:
---   Dry Bulk  -> likely TIGHTENING, confidence MEDIUM
---   Container -> likely MIXED, confidence MEDIUM_HIGH
---
--- These are expectations for regression checking only, not defaults.
--- If the underlying evidence changes, the state machine must be allowed
--- to return a different state.
--- ============================================================
