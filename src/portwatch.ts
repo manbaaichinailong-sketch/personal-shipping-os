@@ -436,19 +436,19 @@ export interface IngestResult {
   warnings: string[];
 }
 
-async function createRun(db: any, runId: string, now: Date): Promise<void> {
-  // A completed run is never reset: reusing its id must not unpublish or
-  // reopen it for staged writes. Only a failed run may be retried.
-  await db
+async function createRun(db: any, runId: string, now: Date): Promise<boolean> {
+  // Runs are never reopened: a failed run is sealed with its staged
+  // rows, a completed run stays published. Retries use a new run_id,
+  // so old and new staged data can never mix under one publication.
+  const result = await db
     .prepare(
       `INSERT INTO portwatch_ingest_runs (run_id, started_at, status)
        VALUES (?, ?, 'running')
-       ON CONFLICT(run_id) DO UPDATE SET started_at = excluded.started_at, status = 'running',
-         finished_at = NULL, published_at = NULL, error = NULL
-       WHERE portwatch_ingest_runs.status = 'failed'`
+       ON CONFLICT(run_id) DO NOTHING`
     )
     .bind(runId, now.toISOString())
     .run();
+  return (result?.meta?.changes ?? 0) > 0;
 }
 
 async function failRun(
@@ -497,20 +497,23 @@ export async function ingestRows(
   runId: string,
   now: Date,
   clock: () => Date = () => new Date(),
-  coverage?: { collectedAt: Date; fetchFromDate: string }
+  coverage?: { collectedAt: Date; fetchFromDate: string },
+  preCreated = false
 ): Promise<IngestResult> {
   const nowIso = now.toISOString();
   const collectedIso = (coverage?.collectedAt ?? now).toISOString();
   const sourceLatestDate = rows.length ? rows.map((r) => r.date).sort().at(-1)! : null;
   const warnings = rows.flatMap((r) => rowWarnings(r).map((w) => `${r.portid} ${r.date}: ${w}`));
-  await createRun(db, runId, now);
+  const created = await createRun(db, runId, now);
   try {
-    const runState = await db
-      .prepare(`SELECT status FROM portwatch_ingest_runs WHERE run_id = ?`)
-      .bind(runId)
-      .first();
-    if (runState?.status === "completed") {
-      throw new Error(`run ${runId} already published; refusing to append history`);
+    if (!created && !preCreated) {
+      const runState = await db
+        .prepare(`SELECT status FROM portwatch_ingest_runs WHERE run_id = ?`)
+        .bind(runId)
+        .first();
+      throw new Error(
+        `run ${runId} already exists (${runState?.status ?? "unknown"}) and is sealed; retry with a new run_id`
+      );
     }
     await db
       .prepare(
@@ -534,14 +537,35 @@ export async function ingestRows(
     // Stale-snapshot rejection: a snapshot collected earlier than the
     // published baseline for a key must not roll that key back.
     // Missing keys still fill in.
+    const confirmations = new Map<string, string>();
+    if (minDate) {
+      const found = await db
+        .prepare(
+          `SELECT c.portid, c.date, MAX(c.collected_at) AS confirmed_at
+           FROM portwatch_run_confirmations c
+           JOIN portwatch_ingest_runs r ON r.run_id = c.run_id AND r.status = 'completed'
+           WHERE c.date >= ?
+           GROUP BY c.portid, c.date`
+        )
+        .bind(minDate)
+        .all()
+        .catch(() => ({ results: [] }));
+      for (const row of found.results ?? []) {
+        confirmations.set(`${row.portid}|${row.date}`, row.confirmed_at);
+      }
+    }
+
     const historyStatements: any[] = [];
     const dailyStatements: any[] = [];
     let rowsChanged = 0;
     let rowsSkippedStale = 0;
     for (const row of rows) {
       const prev = baseline.get(`${row.portid}|${row.date}`);
-      const prevCollected = prev?.run_collected_at as string | undefined;
-      if (prev && prevCollected && collectedIso < prevCollected) {
+      const prevCollected = [prev?.run_collected_at, confirmations.get(`${row.portid}|${row.date}`)]
+        .filter(Boolean)
+        .sort()
+        .at(-1) as string | undefined;
+      if (prevCollected && collectedIso < prevCollected) {
         rowsSkippedStale += 1;
         continue;
       }
@@ -559,6 +583,14 @@ export async function ingestRows(
             .bind(row.portid, row.date, runId, nowIso, changeType, row.portname, ...values)
         );
       }
+      historyStatements.push(
+        db
+          .prepare(
+            `INSERT OR IGNORE INTO portwatch_run_confirmations (run_id, portid, date, collected_at)
+             VALUES (?, ?, ?, ?)`
+          )
+          .bind(runId, row.portid, row.date, collectedIso)
+      );
       dailyStatements.push(
         db
           .prepare(
@@ -638,7 +670,7 @@ export async function ingestPortWatch(
   }
   // ingestRows reuses the same run row (createRun upserts it back to
   // running) and records its own failures.
-  return ingestRows(db, rows, runId, now, clock, { collectedAt: clock(), fetchFromDate });
+  return ingestRows(db, rows, runId, now, clock, { collectedAt: clock(), fetchFromDate }, true);
 }
 
 export interface HistoryRow extends ChokepointRow {

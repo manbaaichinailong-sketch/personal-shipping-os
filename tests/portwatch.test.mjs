@@ -165,7 +165,7 @@ function fakeDb(existingRows = []) {
         },
         async run() {
           calls.run.push({ sql, bindings: this.bindings });
-          return {};
+          return { meta: { changes: 1 } };
         },
         async all() {
           return { results: existingRows };
@@ -246,7 +246,7 @@ async function sqliteDb() {
         sql,
         bindings: [],
         bind(...values) { this.bindings = values; return this; },
-        async run() { raw.prepare(sql).run(...this.bindings); return {}; },
+        async run() { const r = raw.prepare(sql).run(...this.bindings); return { meta: { changes: Number(r.changes) } }; },
         async all() { return { results: raw.prepare(sql).all(...this.bindings) }; },
         async first() { return raw.prepare(sql).get(...this.bindings) ?? null; }
       };
@@ -438,6 +438,63 @@ test("worker ingest rejects stale snapshot and completed run reuse", async () =>
   assert.equal(status.chokepoints[0].last7.meanNTotal, 70);
   await assert.rejects(
     ingestRows(db, [row("2026-12-20", 99)], "w-new", new Date("2026-12-27T06:20:00Z"), clock("2026-12-27T06:20:30Z")),
-    /already published/
+    /sealed/
   );
+});
+
+test("zero-change confirmation blocks later stale value (backfill + worker)", async () => {
+  const { buildBackfillSql } = await import("../scripts/portwatch_backfill.mjs");
+  for (const mode of ["backfill", "worker"]) {
+    const db = await sqliteDb();
+    const apply = async (runId, collected, value) => {
+      if (mode === "backfill") {
+        db.raw.exec(buildBackfillSql([row("2026-12-20", value)], runId, collected, "2026-12-14"));
+      } else {
+        await ingestRows(
+          db, [row("2026-12-20", value)], runId, new Date(collected),
+          () => new Date(collected),
+          { collectedAt: new Date(collected), fetchFromDate: "2026-12-14" }
+        );
+      }
+    };
+    await apply("a", "2026-12-27T06:10:00.000Z", 70);
+    await apply("b", "2026-12-27T06:13:00.000Z", 70); // zero change, advances watermark
+    await apply("c", "2026-12-27T06:12:00.000Z", 50); // stale, must be rejected
+    let status = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date("2026-12-27T07:00:00Z"));
+    assert.equal(status.chokepoints[0].last7.meanNTotal, 70, mode);
+    const daily = db.raw
+      .prepare("SELECT n_total FROM portwatch_chokepoint_daily WHERE portid='chokepoint1' AND date='2026-12-20'")
+      .get();
+    assert.equal(daily.n_total, 70, mode);
+    await apply("d", "2026-12-27T06:17:00.000Z", 80); // newer revision still wins
+    status = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date("2026-12-27T07:00:00Z"));
+    assert.equal(status.chokepoints[0].last7.meanNTotal, 80, mode);
+  }
+});
+
+test("failed run_id is sealed; retry must use a new id", async () => {
+  const db = await sqliteDb();
+  const rows40 = series("2026-12-20", 60, 40);
+  db.failOnBatch = 2;
+  await assert.rejects(
+    ingestRows(db, rows40, "run-x", new Date("2026-12-23T00:00:00Z"), () => new Date("2026-12-23T00:02:00Z")),
+    /injected/
+  );
+  db.failOnBatch = -1;
+  const rows70 = series("2026-12-20", 60, 70);
+  await assert.rejects(
+    ingestRows(db, rows70, "run-x", new Date("2026-12-23T01:00:00Z"), () => new Date("2026-12-23T01:02:00Z")),
+    /sealed/
+  );
+  const retry = await ingestRows(db, rows70, "run-y", new Date("2026-12-23T01:00:00Z"), () => new Date("2026-12-23T01:02:00Z"));
+  assert.equal(retry.rowsChanged, 60);
+  const status = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date("2026-12-24T00:00:00Z"));
+  assert.equal(status.chokepoints[0].last28.meanNTotal, 70); // no 40/70 mix
+  const x = db.raw.prepare("SELECT status FROM portwatch_ingest_runs WHERE run_id='run-x'").get();
+  assert.equal(x.status, "failed");
+  const between = await getChokepointStatus(
+    db, { portid: "chokepoint1", asOf: "2026-12-23T00:30:00Z" }, new Date("2026-12-24T00:00:00Z")
+  );
+  assert.equal(between.ingest_status, "FETCH_FAILED");
+  assert.equal(between.chokepoints[0].last28.observedDays, 0);
 });

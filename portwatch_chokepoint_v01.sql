@@ -83,3 +83,18 @@ CREATE INDEX IF NOT EXISTS idx_portwatch_daily_date
   ON portwatch_chokepoint_daily (date);
 CREATE INDEX IF NOT EXISTS idx_portwatch_history_observed
   ON portwatch_chokepoint_history (observed_at);
+
+-- Per-key confirmation watermark: every published run that actually
+-- contained a key confirms it at its collected_at, even when the value
+-- was unchanged and no history row was written. Stale-snapshot
+-- rejection compares against the latest confirmation, so an old value
+-- cannot slip in after a zero-change confirmation of the new value.
+CREATE TABLE IF NOT EXISTS portwatch_run_confirmations (
+  run_id TEXT NOT NULL,
+  portid TEXT NOT NULL,
+  date TEXT NOT NULL,
+  collected_at TEXT NOT NULL,
+  PRIMARY KEY (run_id, portid, date)
+);
+CREATE INDEX IF NOT EXISTS idx_portwatch_confirmations_key
+  ON portwatch_run_confirmations (portid, date, collected_at);

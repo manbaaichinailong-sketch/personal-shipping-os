@@ -144,6 +144,9 @@ for (let i = 0; i < rows.length; i += 100) {
       `AND (r2.published_at > r.published_at OR (r2.published_at = r.published_at AND h2.run_id > h.run_id))))\n` +
       `AND NOT EXISTS (SELECT 1 ${publishedJoin}WHERE h.portid = v.portid AND h.date = v.date ` +
       `AND r.collected_at IS NOT NULL AND r.collected_at > ${sqlString(collectedAt)})\n` +
+      `AND NOT EXISTS (SELECT 1 FROM portwatch_run_confirmations c ` +
+      `JOIN portwatch_ingest_runs rc ON rc.run_id = c.run_id AND rc.status = 'completed' ` +
+      `WHERE c.portid = v.portid AND c.date = v.date AND c.collected_at > ${sqlString(collectedAt)})\n` +
       `AND EXISTS (SELECT 1 FROM portwatch_ingest_runs r4 WHERE r4.run_id = ${sqlString(runId)} AND r4.status = 'running');`
   );
   const latestValues = chunk
@@ -152,6 +155,14 @@ for (let i = 0; i < rows.length; i += 100) {
         `(${sqlString(r.portid)}, ${sqlString(r.date)}, ${sqlString(r.portname)}, ${NUMERIC.map((f) => r[f]).join(", ")}, ${DB_NOW}, ${DB_NOW}, ${sqlString(runId)})`
     )
     .join(",\n");
+  // Confirmation watermark: staged with the run, effective on publish,
+  // advances even when values are unchanged.
+  const confirmationValues = chunk
+    .map((r) => `(${sqlString(runId)}, ${sqlString(r.portid)}, ${sqlString(r.date)}, ${sqlString(collectedAt)})`)
+    .join(",\n");
+  lines.push(
+    `INSERT OR IGNORE INTO portwatch_run_confirmations (run_id, portid, date, collected_at) VALUES\n${confirmationValues};`
+  );
   // Daily cache refresh runs after publish (below) and never regresses
   // past a newer published run when an old file is replayed.
   dailyLines.push(
