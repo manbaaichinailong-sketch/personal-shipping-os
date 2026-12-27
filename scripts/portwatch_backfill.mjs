@@ -36,14 +36,23 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) {
 }
 
 async function fetchAll() {
+  const where = `date >= DATE '${fromDate}'`;
+  const countParams = new URLSearchParams({ where, returnCountOnly: "true", f: "json" });
+  const countRes = await fetch(`${QUERY_URL}?${countParams}`);
+  if (!countRes.ok) throw new Error(`PortWatch count HTTP ${countRes.status}`);
+  const countData = await countRes.json();
+  if (countData?.error || !Number.isInteger(countData?.count)) {
+    throw new Error(`PortWatch count failed: ${JSON.stringify(countData)}`);
+  }
+  const expected = countData.count;
   const rows = [];
   const seen = new Set();
   const pageSize = 5000;
   for (let offset = 0; ; offset += pageSize) {
     const params = new URLSearchParams({
-      where: `date >= DATE '${fromDate}'`,
+      where,
       outFields: "*",
-      orderByFields: "date DESC, portid ASC",
+      orderByFields: "date DESC, portid ASC, ObjectId ASC",
       resultRecordCount: String(pageSize),
       resultOffset: String(offset),
       maxRecordCountFactor: "5",
@@ -66,7 +75,12 @@ async function fetchAll() {
       rows.push(a);
     }
     console.error(`fetched ${rows.length} rows...`);
-    if (features.length < pageSize) break;
+    if (features.length === 0) break;
+    if (features.length < pageSize && !data?.exceededTransferLimit) break;
+    if (offset > expected + pageSize) break;
+  }
+  if (rows.length !== expected) {
+    throw new Error(`pagination incomplete: fetched ${rows.length} unique rows, source count ${expected}`);
   }
   return rows;
 }
@@ -88,21 +102,31 @@ const lines = [
   `-- PortWatch backfill generated ${nowIso}, from ${fromDate}, ${rows.length} rows, latest ${latest}`,
   `-- Source: Kpler; UN Global Platform; IMF PortWatch (portwatch.imf.org)`,
   `INSERT INTO portwatch_ingest_runs (run_id, started_at, finished_at, status, source_latest_date, rows_fetched, rows_changed)`,
-  `VALUES (${sqlString(runId)}, ${sqlString(nowIso)}, ${sqlString(nowIso)}, 'completed', ${sqlString(latest)}, ${rows.length}, ${rows.length})`,
+  `VALUES (${sqlString(runId)}, ${sqlString(nowIso)}, ${sqlString(nowIso)}, 'completed', ${sqlString(latest)}, ${rows.length}, 0)`,
   `ON CONFLICT(run_id) DO NOTHING;`
 ];
 
 // Multi-row inserts, 100 rows per statement, keep statements modest.
 for (let i = 0; i < rows.length; i += 100) {
   const chunk = rows.slice(i, i + 100);
+  // Guarded history insert: re-running a backfill (new run_id each time)
+  // must not duplicate history. A history row is written only when the
+  // value is new or differs from the current latest, mirroring
+  // ingestRows() in src/portwatch.ts.
   const historyValues = chunk
     .map(
       (r) =>
-        `(${sqlString(r.portid)}, ${sqlString(r.date)}, ${sqlString(runId)}, ${sqlString(nowIso)}, 'new', ${sqlString(r.portname)}, ${NUMERIC.map((f) => r[f]).join(", ")})`
+        `(${sqlString(r.portid)}, ${sqlString(r.date)}, ${sqlString(r.portname)}, ${NUMERIC.map((f) => r[f]).join(", ")})`
     )
     .join(",\n");
+  const sameAsDaily = NUMERIC.map((f) => `d.${f} = v.${f}`).join(" AND ");
   lines.push(
-    `INSERT OR IGNORE INTO portwatch_chokepoint_history (portid, date, run_id, observed_at, change_type, portname, ${cols}) VALUES\n${historyValues};`
+    `WITH v(portid, date, portname, ${cols}) AS (VALUES\n${historyValues})\n` +
+      `INSERT OR IGNORE INTO portwatch_chokepoint_history (portid, date, run_id, observed_at, change_type, portname, ${cols})\n` +
+      `SELECT v.portid, v.date, ${sqlString(runId)}, ${sqlString(nowIso)}, ` +
+      `CASE WHEN EXISTS (SELECT 1 FROM portwatch_chokepoint_daily d WHERE d.portid = v.portid AND d.date = v.date) THEN 'revised' ELSE 'new' END, ` +
+      `v.portname, ${NUMERIC.map((f) => `v.${f}`).join(", ")} FROM v\n` +
+      `WHERE NOT EXISTS (SELECT 1 FROM portwatch_chokepoint_daily d WHERE d.portid = v.portid AND d.date = v.date AND d.portname = v.portname AND ${sameAsDaily});`
   );
   const latestValues = chunk
     .map(
@@ -118,5 +142,8 @@ for (let i = 0; i < rows.length; i += 100) {
   );
 }
 
+lines.push(
+  `UPDATE portwatch_ingest_runs SET rows_changed = (SELECT COUNT(*) FROM portwatch_chokepoint_history WHERE run_id = ${sqlString(runId)}) WHERE run_id = ${sqlString(runId)};`
+);
 writeFileSync(outPath, lines.join("\n") + "\n");
 console.error(`wrote ${outPath}: ${rows.length} rows, latest ${latest}, run ${runId}`);

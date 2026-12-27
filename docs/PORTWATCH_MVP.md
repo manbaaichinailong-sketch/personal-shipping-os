@@ -1,6 +1,6 @@
 # IMF PortWatch 咽喉要道证据层 MVP
 
-状态：实现完成，待 Draft PR 审查；**未部署、未写线上 D1**。
+状态：2026-12-27 已部署 Alpha（建表、回填 81,508 行、周三 cron）；PR #4 审查缺陷已修复（见下）。
 关联：Issue #3（提案与 ChatGPT 复核）、`docs/MIGRATION_V2.md` Step 6（正式切换清单）。
 
 ## 定位
@@ -54,8 +54,28 @@ npx wrangler deploy --config wrangler.v221.deploy.jsonc
 # 4. 冒烟：调用 get_chokepoint_status（无参 / portid / segment 各一次）
 ```
 
-注意：正式切换前清单（MCP 鉴权等）见 MIGRATION_V2 Step 6；
-Alpha 部署不等于正式入口切换，默认 `wrangler.jsonc` 仍是 V1 + CDFI cron。
+注意：正式切换前清单见 MIGRATION_V2 Step 6；Alpha 部署不等于正式入口
+切换，默认 `wrangler.jsonc` 仍是 V1 + CDFI cron。
+
+## MCP 鉴权
+
+`/mcp` 要求 `Authorization: Bearer <MCP_AUTH_TOKEN>`（Worker secret，
+fail-closed：未配置返回 503，无/错 token 返回 401）。轮换：
+`wrangler secret put MCP_AUTH_TOKEN --config wrangler.v221.deploy.jsonc`
+后更新各 MCP 客户端配置。根路径 `/` 仅返回版本信息，不含数据。
+
+## 审查缺陷修复（2026-12-27）
+
+- 历史版本恢复：`get_chokepoint_status` 新增 `as_of` 参数，按 history
+  表回放该时点实际可得的 vintage（回填行 observed_at 为回填日，
+  此前时点返回 NO_DATA，属实标注而非伪造当年版本）。
+- 重复回填：回填脚本 history 插入加守卫（与 latest 相同不写），
+  重新生成再执行不再重复记 history；rows_changed 由实际写入数计算。
+- 分页完整性：抓取先查源端 count，唯一行数不一致直接失败保留旧数据；
+  处理 exceededTransferLimit，排序加 ObjectId 稳定分页。
+- 新鲜度：未来日期标 INVALID_FUTURE 不再算 CURRENT；ingest 健康
+  （OK/FETCH_FAILED/NO_RUNS）与来源新鲜度分开返回，抓取失败不被
+  仍 CURRENT 的数据掩盖。
 
 ## 事件验证（进评分前必须过）
 

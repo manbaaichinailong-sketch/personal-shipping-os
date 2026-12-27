@@ -10,6 +10,7 @@ import {
   fetchChokepointRows,
   ingestRows,
   parseFeature,
+  replayHistory,
   rowWarnings,
   summarizeChokepoint
 } from "../src/portwatch.ts";
@@ -72,12 +73,23 @@ test("fetchChokepointRows paginates and deduplicates", async () => {
     page([])
   ];
   let call = 0;
-  const rows = await fetchChokepointRows("2026-12-01", async () => pages[call++], 2);
+  const fetchMock = async (url) =>
+    url.includes("returnCountOnly")
+      ? { ok: true, status: 200, json: async () => ({ count: 3 }) }
+      : pages[call++];
+  const rows = await fetchChokepointRows("2026-12-01", fetchMock, 2);
   assert.equal(rows.length, 3);
   await assert.rejects(
     fetchChokepointRows("2026-12-01", async () => ({ ok: false, status: 503, json: async () => ({}) })),
     /HTTP 503/
   );
+  // Truncated pagination (source count says more) must fail, not ingest partial data.
+  let call2 = 0;
+  const truncated = async (url) =>
+    url.includes("returnCountOnly")
+      ? { ok: true, status: 200, json: async () => ({ count: 99 }) }
+      : pages[call2++] ?? page([]);
+  await assert.rejects(fetchChokepointRows("2026-12-01", truncated, 2), /pagination incomplete/);
 });
 
 test("freshness follows the Tuesday release window, not a fixed lag", () => {
@@ -95,6 +107,8 @@ test("freshness follows the Tuesday release window, not a fixed lag", () => {
   // Two missed cycles = stale UNKNOWN; no data = NO_DATA.
   assert.equal(assessFreshness("2026-12-20", new Date("2027-01-13T12:00:00Z")).status, "STALE_UNKNOWN");
   assert.equal(assessFreshness(null, new Date("2026-12-26T12:00:00Z")).status, "NO_DATA");
+  // Future-dated latest is invalid, never CURRENT.
+  assert.equal(assessFreshness("2027-01-05", new Date("2026-12-26T12:00:00Z")).status, "INVALID_FUTURE");
 });
 
 test("summary computes means, changes and split; sparse windows are null", () => {
@@ -179,4 +193,19 @@ test("ingest writes history only for new/revised rows and is idempotent", async 
     .filter((s) => s.sql.includes("portwatch_chokepoint_history"));
   assert.equal(revisedInserts.length, 1);
   assert.ok(revisedInserts[0].bindings.includes("revised"));
+});
+
+test("replayHistory reconstructs the vintage known at asOf", () => {
+  const hist = [
+    { ...row("2026-12-20", 52), run_id: "run-1", observed_at: "2026-12-23T00:00:00Z", change_type: "new" },
+    { ...row("2026-12-20", 40), run_id: "run-2", observed_at: "2026-12-30T00:00:00Z", change_type: "revised" },
+    { ...row("2026-12-21", 55), run_id: "run-2", observed_at: "2026-12-30T00:00:00Z", change_type: "new" }
+  ];
+  const before = replayHistory(hist, "2026-12-29T00:00:00Z");
+  assert.equal(before.length, 1);
+  assert.equal(before[0].n_total, 52); // pre-revision value, later row absent
+  const after = replayHistory(hist, "2027-01-01T00:00:00Z");
+  assert.equal(after.length, 2);
+  assert.equal(after.find((r) => r.date === "2026-12-20").n_total, 40);
+  assert.equal(replayHistory(hist, "2026-12-01T00:00:00Z").length, 0);
 });

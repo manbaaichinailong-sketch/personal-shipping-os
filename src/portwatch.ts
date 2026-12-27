@@ -147,13 +147,28 @@ export async function fetchChokepointRows(
   pageSize = 5000
 ): Promise<ChokepointRow[]> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) throw new Error(`bad fromDate: ${fromDate}`);
+  const where = `date >= DATE '${fromDate}'`;
+  // Integrity anchor: a short page alone does not prove completeness
+  // (the server may cap a page below the requested size), so verify the
+  // unique rows fetched against the source's own count.
+  const countParams = new URLSearchParams({ where, returnCountOnly: "true", f: "json" });
+  const countRes = await fetchFn(`${PORTWATCH_QUERY_URL}?${countParams}`);
+  if (!countRes.ok) throw new Error(`PortWatch count HTTP ${countRes.status}`);
+  const countData = await countRes.json();
+  if (countData?.error) throw new Error(`PortWatch count error: ${JSON.stringify(countData.error)}`);
+  const expected = countData?.count;
+  if (!Number.isInteger(expected) || expected < 0) {
+    throw new Error(`PortWatch count missing: ${JSON.stringify(countData)}`);
+  }
   const rows: ChokepointRow[] = [];
   const seen = new Set<string>();
   for (let offset = 0; ; offset += pageSize) {
     const params = new URLSearchParams({
-      where: `date >= DATE '${fromDate}'`,
+      where,
       outFields: "*",
-      orderByFields: "date DESC, portid ASC",
+      // ObjectId tiebreak keeps pagination stable if upstream ever
+      // contains duplicate (portid, date) rows.
+      orderByFields: "date DESC, portid ASC, ObjectId ASC",
       resultRecordCount: String(pageSize),
       resultOffset: String(offset),
       maxRecordCountFactor: "5",
@@ -171,7 +186,14 @@ export async function fetchChokepointRows(
       seen.add(key);
       rows.push(row);
     }
-    if (features.length < pageSize) break;
+    if (features.length === 0) break;
+    if (features.length < pageSize && !data?.exceededTransferLimit) break;
+    if (offset > expected + pageSize) break; // safety net; count check below decides
+  }
+  if (rows.length !== expected) {
+    throw new Error(
+      `PortWatch pagination incomplete: fetched ${rows.length} unique rows, source count ${expected}; keeping previous data`
+    );
   }
   return rows;
 }
@@ -182,7 +204,12 @@ export async function fetchChokepointRows(
 // the weekday. Judge missed releases, not a fixed lag threshold.
 // ---------------------------------------------------------------------------
 
-export type FreshnessStatus = "CURRENT" | "SOURCE_NOT_UPDATED" | "STALE_UNKNOWN" | "NO_DATA";
+export type FreshnessStatus =
+  | "CURRENT"
+  | "SOURCE_NOT_UPDATED"
+  | "STALE_UNKNOWN"
+  | "NO_DATA"
+  | "INVALID_FUTURE";
 
 export interface Freshness {
   status: FreshnessStatus;
@@ -227,6 +254,10 @@ export function assessFreshness(latestDate: string | null, now: Date): Freshness
     return { status: "NO_DATA", latestDate: null, lagDays: null, expectedLatestDate: expected };
   }
   const lagDays = Math.round((toUtcDate(toIso(now)).getTime() - toUtcDate(latestDate).getTime()) / 86400000);
+  if (lagDays < 0) {
+    // Future-dated observations are a data error, never "current".
+    return { status: "INVALID_FUTURE", latestDate, lagDays, expectedLatestDate: expected };
+  }
   if (latestDate >= expected) {
     return { status: "CURRENT", latestDate, lagDays, expectedLatestDate: expected };
   }
@@ -340,8 +371,12 @@ export function summarizeChokepoint(
   if (freshness.status === "SOURCE_NOT_UPDATED") {
     warnings.push("Latest release has not arrived yet; figures are one publication cycle old.");
   }
-  if (freshness.status === "STALE_UNKNOWN" || freshness.status === "NO_DATA") {
-    warnings.push("Data is stale or missing: treat as UNKNOWN evidence, do not infer current conditions.");
+  if (
+    freshness.status === "STALE_UNKNOWN" ||
+    freshness.status === "NO_DATA" ||
+    freshness.status === "INVALID_FUTURE"
+  ) {
+    warnings.push("Data is stale, missing or future-dated: treat as UNKNOWN evidence, do not infer current conditions.");
   }
 
   return {
@@ -491,9 +526,30 @@ export async function ingestPortWatch(db: any, now: Date = new Date()): Promise<
   return ingestRows(db, rows, runId, now);
 }
 
+export interface HistoryRow extends ChokepointRow {
+  run_id: string;
+  observed_at: string;
+  change_type: string;
+}
+
+/**
+ * Vintage replay: reconstruct what was known at `asOf` from the
+ * append-only history. For each (portid, date) the last observation at
+ * or before asOf wins; ties break by run_id for determinism. Rows first
+ * observed after asOf are absent, exactly as they were then.
+ */
+export function replayHistory(history: HistoryRow[], asOf: string): ChokepointRow[] {
+  const sorted = [...history]
+    .filter((h) => h.observed_at <= asOf)
+    .sort((a, b) => a.observed_at.localeCompare(b.observed_at) || a.run_id.localeCompare(b.run_id));
+  const latest = new Map<string, HistoryRow>();
+  for (const h of sorted) latest.set(`${h.portid}|${h.date}`, h);
+  return [...latest.values()].map(({ run_id, observed_at, change_type, ...row }) => row);
+}
+
 export async function getChokepointStatus(
   db: any,
-  options: { portid?: string; segment?: Segment } = {},
+  options: { portid?: string; segment?: Segment; asOf?: string } = {},
   now: Date = new Date()
 ) {
   const portids = resolvePortids(options.portid, options.segment);
@@ -507,23 +563,65 @@ export async function getChokepointStatus(
       citation: PORTWATCH_CITATION
     };
   }
-  const since = addDays(toIso(now), -400);
+  const effectiveNow = options.asOf ? new Date(options.asOf) : now;
+  if (Number.isNaN(effectiveNow.getTime())) throw new Error(`bad asOf: ${options.asOf}`);
+  const since = addDays(toIso(effectiveNow), -400);
   const placeholders = portids.map(() => "?").join(", ");
-  const found = await db
+  let rows: ChokepointRow[];
+  if (options.asOf) {
+    const found = await db
+      .prepare(
+        `SELECT portid, date, portname, ${VALUE_COLUMNS}, run_id, observed_at, change_type
+         FROM portwatch_chokepoint_history
+         WHERE portid IN (${placeholders}) AND date >= ? AND observed_at <= ?
+         ORDER BY observed_at, run_id`
+      )
+      .bind(...portids, since, effectiveNow.toISOString())
+      .all();
+    rows = replayHistory((found.results ?? []) as HistoryRow[], effectiveNow.toISOString());
+  } else {
+    const found = await db
+      .prepare(
+        `SELECT portid, date, portname, ${VALUE_COLUMNS} FROM portwatch_chokepoint_daily
+         WHERE portid IN (${placeholders}) AND date >= ? ORDER BY portid, date`
+      )
+      .bind(...portids, since)
+      .all();
+    rows = (found.results ?? []) as ChokepointRow[];
+  }
+  const summaries = portids.map((id) => summarizeChokepoint(id, rows, effectiveNow));
+  // Ingest health is separate from source freshness: a broken cron must
+  // not hide behind still-current data, and vice versa.
+  const lastRun = await db
     .prepare(
-      `SELECT portid, date, portname, ${VALUE_COLUMNS} FROM portwatch_chokepoint_daily
-       WHERE portid IN (${placeholders}) AND date >= ? ORDER BY portid, date`
+      `SELECT run_id, started_at, finished_at, status, source_latest_date, error
+       FROM portwatch_ingest_runs ORDER BY started_at DESC LIMIT 1`
     )
-    .bind(...portids, since)
-    .all();
-  const rows = (found.results ?? []) as ChokepointRow[];
-  const summaries = portids.map((id) => summarizeChokepoint(id, rows, now));
+    .first()
+    .catch(() => null);
+  const ingestStatus = !lastRun
+    ? "NO_RUNS"
+    : lastRun.status === "completed"
+      ? "OK"
+      : lastRun.status === "failed"
+        ? "FETCH_FAILED"
+        : "RUNNING";
   return {
     evidence_status: summaries.every((s) => s.evidenceStatus === "CURRENT")
-      ? "CURRENT"
-      : summaries.some((s) => s.evidenceStatus === "STALE_UNKNOWN" || s.evidenceStatus === "NO_DATA")
+      ? ingestStatus === "FETCH_FAILED"
+        ? "FETCH_FAILED"
+        : "CURRENT"
+      : summaries.some(
+            (s) =>
+              s.evidenceStatus === "STALE_UNKNOWN" ||
+              s.evidenceStatus === "NO_DATA" ||
+              s.evidenceStatus === "INVALID_FUTURE"
+          )
         ? "UNKNOWN"
         : "SOURCE_NOT_UPDATED",
+    ingest_status: ingestStatus,
+    last_ingest_run: lastRun ?? null,
+    as_of: options.asOf ?? null,
     scope_note:
       "Evidence layer only; not an input to cycle scoring. Do not sum transits across chokepoints: the same ship passing Suez and Bab el-Mandeb is one voyage, not two independent volumes.",
     citation: PORTWATCH_CITATION,

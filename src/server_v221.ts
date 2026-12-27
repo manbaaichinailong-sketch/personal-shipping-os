@@ -552,13 +552,14 @@ function createServer(env: any) {
         "IMF PortWatch 咽喉要道日频证据（只读，不进周期评分）：观测通行量与估算运量的 7/28 日均值、环比与同比相对变化、船型拆分、滞后与 AIS 盲区标注。数据过期或未安装时返回 UNKNOWN。portid 与 segment 二选一，都不填返回系统性咽喉（苏伊士/曼德/好望角/巴拿马/霍尔木兹/马六甲）。",
       inputSchema: {
         portid: z.string().optional(),
-        segment: z.enum(["container", "dry_bulk", "tanker"]).optional()
+        segment: z.enum(["container", "dry_bulk", "tanker"]).optional(),
+        as_of: z.string().optional()
       }
     },
-    async ({ portid, segment }) => {
+    async ({ portid, segment, as_of }) => {
       const db = env.shipping_career_history;
       try {
-        return textResult(await getChokepointStatus(db, { portid, segment }));
+        return textResult(await getChokepointStatus(db, { portid, segment, asOf: as_of }));
       } catch (error) {
         return textResult({
           evidence_status: "UNKNOWN",
@@ -571,9 +572,36 @@ function createServer(env: any) {
   return server;
 }
 
+function timingSafeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ba = enc.encode(a);
+  const bb = enc.encode(b);
+  let diff = ba.length ^ bb.length;
+  const len = Math.max(ba.length, bb.length);
+  for (let i = 0; i < len; i += 1) diff |= (ba[i % ba.length] ?? 0) ^ (bb[i % bb.length] ?? 0);
+  return diff === 0;
+}
+
 export default {
   fetch(request, env, ctx) {
     const url = new URL(request.url);
+
+    // MCP auth: fail closed. The Alpha URL is documented, so /mcp
+    // requires Authorization: Bearer <MCP_AUTH_TOKEN> (Worker secret).
+    if (url.pathname === "/mcp") {
+      const token = (env as any).MCP_AUTH_TOKEN as string | undefined;
+      if (!token) {
+        return new Response("MCP auth not configured", { status: 503 });
+      }
+      const header = request.headers.get("authorization") ?? "";
+      const presented = header.startsWith("Bearer ") ? header.slice(7) : "";
+      if (!presented || !timingSafeEqual(presented, token)) {
+        return new Response("Unauthorized", {
+          status: 401,
+          headers: { "www-authenticate": 'Bearer realm="personal-shipping-os"' }
+        });
+      }
+    }
 
     if (url.pathname === "/") {
       return new Response(
