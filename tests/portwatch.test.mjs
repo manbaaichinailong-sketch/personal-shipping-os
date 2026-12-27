@@ -498,3 +498,31 @@ test("failed run_id is sealed; retry must use a new id", async () => {
   assert.equal(between.ingest_status, "FETCH_FAILED");
   assert.equal(between.chokepoints[0].last28.observedDays, 0);
 });
+
+test("ingestPortWatch same-millisecond retry cannot mix sealed rows", async () => {
+  const db = await sqliteDb();
+  const now = new Date("2026-12-30T00:00:00Z");
+  const fetchRows = (value) => async (url) =>
+    url.includes("returnCountOnly")
+      ? { ok: true, status: 200, json: async () => ({ count: 60 }) }
+      : {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            features: series("2026-12-20", 60, value).map((attributes) => ({ attributes }))
+          })
+        };
+  const clock = () => new Date("2026-12-30T00:02:00Z");
+  db.failOnBatch = 2;
+  await assert.rejects(ingestPortWatch(db, now, fetchRows(40), clock), /injected/);
+  db.failOnBatch = -1;
+  // Same `now` => same base run_id; must allocate a fresh id, not reopen.
+  const retry = await ingestPortWatch(db, now, fetchRows(70), clock);
+  assert.equal(retry.rowsChanged, 60);
+  const runs = db.raw.prepare("SELECT run_id, status FROM portwatch_ingest_runs ORDER BY started_at, run_id").all();
+  assert.equal(runs.length, 2);
+  assert.equal(runs.filter((r) => r.status === "failed").length, 1);
+  assert.equal(runs.filter((r) => r.status === "completed").length, 1);
+  const status = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date("2026-12-31T00:00:00Z"));
+  assert.equal(status.chokepoints[0].last28.meanNTotal, 70); // no 40/70 mix
+});
