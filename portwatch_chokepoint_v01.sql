@@ -17,7 +17,10 @@ CREATE TABLE IF NOT EXISTS portwatch_ingest_runs (
   -- Set by the single atomic UPDATE that publishes a run. History rows
   -- are invisible to readers until published_at is set.
   published_at TEXT,
-  warnings TEXT
+  warnings TEXT,
+  -- When the source data was collected (backfill file generation);
+  -- visibility uses import-time published_at, never this.
+  collected_at TEXT
 );
 
 -- Latest known value per (portid, date). Upserted on every ingest;

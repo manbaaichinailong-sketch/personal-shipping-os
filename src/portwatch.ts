@@ -448,14 +448,20 @@ async function createRun(db: any, runId: string, now: Date): Promise<void> {
     .run();
 }
 
-async function failRun(db: any, runId: string, stage: string, error: unknown): Promise<void> {
+async function failRun(
+  db: any,
+  runId: string,
+  stage: string,
+  error: unknown,
+  clock: () => Date = () => new Date()
+): Promise<void> {
   const message = error instanceof Error ? error.message : String(error);
   await db
     .prepare(
       `UPDATE portwatch_ingest_runs SET status = 'failed', finished_at = ?, error = ?
        WHERE run_id = ? AND status = 'running'`
     )
-    .bind(new Date().toISOString(), `${stage}: ${message}`, runId)
+    .bind(clock().toISOString(), `${stage}: ${message}`, runId)
     .run()
     .catch(() => undefined);
 }
@@ -486,7 +492,8 @@ export async function ingestRows(
   db: any,
   rows: ChokepointRow[],
   runId: string,
-  now: Date
+  now: Date,
+  clock: () => Date = () => new Date()
 ): Promise<IngestResult> {
   const nowIso = now.toISOString();
   const sourceLatestDate = rows.length ? rows.map((r) => r.date).sort().at(-1)! : null;
@@ -549,7 +556,7 @@ export async function ingestRows(
     for (let i = 0; i < historyStatements.length; i += 50) {
       await db.batch(historyStatements.slice(i, i + 50));
     }
-    const publishedAt = new Date().toISOString();
+    const publishedAt = clock().toISOString();
     await db
       .prepare(
         `UPDATE portwatch_ingest_runs
@@ -575,7 +582,7 @@ export async function ingestRows(
     }
     return { runId, rowsFetched: rows.length, rowsChanged, sourceLatestDate, warnings };
   } catch (error) {
-    await failRun(db, runId, "ingest", error);
+    await failRun(db, runId, "ingest", error, clock);
     throw error;
   }
 }
@@ -589,7 +596,8 @@ export async function ingestRows(
 export async function ingestPortWatch(
   db: any,
   now: Date = new Date(),
-  fetchFn?: Parameters<typeof fetchChokepointRows>[1]
+  fetchFn?: Parameters<typeof fetchChokepointRows>[1],
+  clock: () => Date = () => new Date()
 ): Promise<IngestResult> {
   const runId = `pw-${now.toISOString().slice(0, 10)}-${now.getTime()}`;
   await createRun(db, runId, now);
@@ -598,12 +606,12 @@ export async function ingestPortWatch(
     rows = await fetchChokepointRows(addDays(toIso(now), -60), fetchFn);
     if (rows.length === 0) throw new Error("PortWatch returned no rows; keeping previous data");
   } catch (error) {
-    await failRun(db, runId, "fetch", error);
+    await failRun(db, runId, "fetch", error, clock);
     throw error;
   }
   // ingestRows reuses the same run row (createRun upserts it back to
   // running) and records its own failures.
-  return ingestRows(db, rows, runId, now);
+  return ingestRows(db, rows, runId, now, clock);
 }
 
 export interface HistoryRow extends ChokepointRow {
@@ -682,11 +690,24 @@ export async function getChokepointStatus(
     .bind(asOfIso)
     .first()
     .catch(() => null);
-  const ingestStatus = !lastRun
+  // Project the run as it stood at asOf: before its terminal moment it
+  // was still running, and its outcome fields were not yet known.
+  const projectedRun =
+    lastRun && (!lastRun.finished_at || asOfIso < lastRun.finished_at)
+      ? {
+          ...lastRun,
+          status: "running",
+          finished_at: null,
+          published_at: null,
+          source_latest_date: null,
+          error: null
+        }
+      : lastRun;
+  const ingestStatus = !projectedRun
     ? "NO_RUNS"
-    : lastRun.status === "completed"
+    : projectedRun.status === "completed"
       ? "OK"
-      : lastRun.status === "failed"
+      : projectedRun.status === "failed"
         ? "FETCH_FAILED"
         : "RUNNING";
   return {
@@ -703,7 +724,7 @@ export async function getChokepointStatus(
         ? "UNKNOWN"
         : "SOURCE_NOT_UPDATED",
     ingest_status: ingestStatus,
-    last_ingest_run: lastRun ?? null,
+    last_ingest_run: projectedRun ?? null,
     last_successful_run: lastSuccess ?? null,
     as_of: options.asOf ?? null,
     scope_note:
