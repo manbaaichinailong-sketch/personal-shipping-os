@@ -8,6 +8,7 @@ import {
   type Priority
 } from "./role_generator_v02";
 import { validateCandidateRecruitmentJD } from "./jd_aware_recruitment_validator";
+import { getChokepointStatus, ingestPortWatch } from "./portwatch";
 
 const textResult = (value: unknown) => ({
   content: [
@@ -544,6 +545,29 @@ function createServer(env: any) {
     }
   );
 
+  server.registerTool(
+    "get_chokepoint_status",
+    {
+      description:
+        "IMF PortWatch 咽喉要道日频证据（只读，不进周期评分）：观测通行量与估算运量的 7/28 日均值、环比与同比相对变化、船型拆分、滞后与 AIS 盲区标注。数据过期或未安装时返回 UNKNOWN。portid 与 segment 二选一，都不填返回系统性咽喉（苏伊士/曼德/好望角/巴拿马/霍尔木兹/马六甲）。",
+      inputSchema: {
+        portid: z.string().optional(),
+        segment: z.enum(["container", "dry_bulk", "tanker"]).optional()
+      }
+    },
+    async ({ portid, segment }) => {
+      const db = env.shipping_career_history;
+      try {
+        return textResult(await getChokepointStatus(db, { portid, segment }));
+      } catch (error) {
+        return textResult({
+          evidence_status: "UNKNOWN",
+          reason: error instanceof Error ? error.message : String(error)
+        });
+      }
+    }
+  );
+
   return server;
 }
 
@@ -562,5 +586,16 @@ export default {
       route: "/mcp",
       responseMode: "auto"
     })(request, env, ctx);
+  },
+
+  // Weekly PortWatch ingest (cron in wrangler.v221.deploy.jsonc:
+  // Wed 08:00 Beijing = Tue 24:00 UTC, after the Tuesday ET release).
+  // This is the only scheduled handler; do not add another entry point.
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(
+      ingestPortWatch((env as any).shipping_career_history).catch((error) => {
+        console.error("PortWatch ingest failed", error);
+      })
+    );
   }
 } satisfies ExportedHandler;

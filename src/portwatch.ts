@@ -1,0 +1,532 @@
+/**
+ * IMF PortWatch chokepoint evidence layer (MVP, Issue #3).
+ *
+ * Evidence only: nothing here feeds cycle scoring. Capacity figures are
+ * draft-change estimates from satellite AIS, not customs data; use
+ * relative changes and multi-day means, never single-day absolutes.
+ * Counts are *observed* transits: AIS shutdown / GPS interference in
+ * conflict areas (Hormuz, Red Sea, Kerch) can mimic a traffic drop.
+ *
+ * Source: Kpler; UN Global Platform; IMF PortWatch (portwatch.imf.org)
+ */
+
+export const PORTWATCH_QUERY_URL =
+  "https://services9.arcgis.com/weJ1QsnbMYJlCHdG/arcgis/rest/services/Daily_Chokepoints_Data/FeatureServer/0/query";
+
+export const PORTWATCH_CITATION =
+  "Sources: Kpler; UN Global Platform; IMF PortWatch (portwatch.imf.org)";
+
+export type Segment = "container" | "dry_bulk" | "tanker";
+
+export interface ChokepointMeta {
+  portid: string;
+  portname: string;
+  /** Segments this chokepoint is evidence for (not a scoring input). */
+  segments: Segment[];
+  aisBlindSpotRisk?: boolean;
+}
+
+export const CHOKEPOINTS: ChokepointMeta[] = [
+  { portid: "chokepoint1", portname: "Suez Canal", segments: ["container", "dry_bulk", "tanker"], aisBlindSpotRisk: true },
+  { portid: "chokepoint2", portname: "Panama Canal", segments: ["container", "dry_bulk", "tanker"] },
+  { portid: "chokepoint3", portname: "Bosporus Strait", segments: ["dry_bulk", "tanker"] },
+  { portid: "chokepoint4", portname: "Bab el-Mandeb Strait", segments: ["container", "dry_bulk", "tanker"], aisBlindSpotRisk: true },
+  { portid: "chokepoint5", portname: "Malacca Strait", segments: ["container", "dry_bulk", "tanker"] },
+  { portid: "chokepoint6", portname: "Strait of Hormuz", segments: ["tanker", "container"], aisBlindSpotRisk: true },
+  { portid: "chokepoint7", portname: "Cape of Good Hope", segments: ["container", "dry_bulk", "tanker"] },
+  { portid: "chokepoint8", portname: "Gibraltar Strait", segments: ["container", "tanker"] },
+  { portid: "chokepoint9", portname: "Dover Strait", segments: ["container", "dry_bulk", "tanker"] },
+  { portid: "chokepoint10", portname: "Oresund Strait", segments: ["dry_bulk", "tanker"] },
+  { portid: "chokepoint11", portname: "Taiwan Strait", segments: ["container", "dry_bulk"] },
+  { portid: "chokepoint12", portname: "Korea Strait", segments: ["container", "dry_bulk"] },
+  { portid: "chokepoint13", portname: "Tsugaru Strait", segments: ["dry_bulk"] },
+  { portid: "chokepoint14", portname: "Luzon Strait", segments: ["container", "dry_bulk"] },
+  { portid: "chokepoint15", portname: "Lombok Strait", segments: ["dry_bulk", "tanker"] },
+  { portid: "chokepoint16", portname: "Ombai Strait", segments: ["dry_bulk", "tanker"] },
+  { portid: "chokepoint17", portname: "Bohai Strait", segments: ["dry_bulk", "container"] },
+  { portid: "chokepoint18", portname: "Torres Strait", segments: ["dry_bulk"] },
+  { portid: "chokepoint19", portname: "Sunda Strait", segments: ["dry_bulk", "container"] },
+  { portid: "chokepoint20", portname: "Makassar Strait", segments: ["dry_bulk", "tanker"] },
+  { portid: "chokepoint21", portname: "Magellan Strait", segments: ["dry_bulk", "tanker"] },
+  { portid: "chokepoint22", portname: "Yucatan Channel", segments: ["tanker", "container"] },
+  { portid: "chokepoint23", portname: "Windward Passage", segments: ["container", "tanker"] },
+  { portid: "chokepoint24", portname: "Mona Passage", segments: ["container", "tanker"] },
+  { portid: "chokepoint25", portname: "Balabac Strait", segments: ["dry_bulk", "tanker"] },
+  { portid: "chokepoint26", portname: "Bering Strait", segments: ["tanker", "dry_bulk"] },
+  { portid: "chokepoint27", portname: "Mindoro Strait", segments: ["dry_bulk", "container"] },
+  { portid: "chokepoint28", portname: "Kerch Strait", segments: ["dry_bulk", "tanker"], aisBlindSpotRisk: true }
+];
+
+const META_BY_ID = new Map(CHOKEPOINTS.map((c) => [c.portid, c]));
+
+/** Known coverage break: receiver coverage expansion (false jump). */
+const COVERAGE_BREAKS: Record<string, string> = {
+  chokepoint5: "2021-11-01" // Malacca Strait
+};
+
+export interface ChokepointRow {
+  portid: string;
+  date: string; // YYYY-MM-DD
+  portname: string;
+  n_container: number;
+  n_dry_bulk: number;
+  n_general_cargo: number;
+  n_roro: number;
+  n_tanker: number;
+  n_cargo: number;
+  n_total: number;
+  capacity_container: number;
+  capacity_dry_bulk: number;
+  capacity_general_cargo: number;
+  capacity_roro: number;
+  capacity_tanker: number;
+  capacity_cargo: number;
+  capacity: number;
+}
+
+const NUMERIC_FIELDS = [
+  "n_container", "n_dry_bulk", "n_general_cargo", "n_roro", "n_tanker",
+  "n_cargo", "n_total", "capacity_container", "capacity_dry_bulk",
+  "capacity_general_cargo", "capacity_roro", "capacity_tanker",
+  "capacity_cargo", "capacity"
+] as const;
+
+export function parseFeature(attributes: Record<string, unknown>): ChokepointRow {
+  const portid = attributes.portid;
+  const date = attributes.date;
+  const portname = attributes.portname;
+  if (typeof portid !== "string" || !META_BY_ID.has(portid)) {
+    throw new Error(`unknown portid: ${String(portid)}`);
+  }
+  if (typeof date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    throw new Error(`bad date for ${portid}: ${String(date)}`);
+  }
+  if (typeof portname !== "string" || portname.length === 0) {
+    throw new Error(`bad portname for ${portid}`);
+  }
+  const row: Record<string, unknown> = { portid, date, portname };
+  for (const field of NUMERIC_FIELDS) {
+    const value = attributes[field];
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+      throw new Error(`bad ${field} for ${portid} ${date}: ${String(value)}`);
+    }
+    row[field] = value;
+  }
+  return row as unknown as ChokepointRow;
+}
+
+/** Consistency warnings; a mismatch is flagged, never silently "fixed". */
+export function rowWarnings(row: ChokepointRow): string[] {
+  const warnings: string[] = [];
+  const cargo = row.n_container + row.n_dry_bulk + row.n_general_cargo + row.n_roro;
+  if (cargo !== row.n_cargo) warnings.push(`n_cargo mismatch: parts sum ${cargo} != ${row.n_cargo}`);
+  if (row.n_cargo + row.n_tanker !== row.n_total) {
+    warnings.push(`n_total mismatch: n_cargo+n_tanker ${row.n_cargo + row.n_tanker} != ${row.n_total}`);
+  }
+  const capacityCargo =
+    row.capacity_container + row.capacity_dry_bulk + row.capacity_general_cargo + row.capacity_roro;
+  if (capacityCargo !== row.capacity_cargo) {
+    warnings.push(`capacity_cargo mismatch: parts sum ${capacityCargo} != ${row.capacity_cargo}`);
+  }
+  if (row.capacity_cargo + row.capacity_tanker !== row.capacity) {
+    warnings.push(`capacity mismatch: cargo+tanker ${row.capacity_cargo + row.capacity_tanker} != ${row.capacity}`);
+  }
+  return warnings;
+}
+
+type FetchFn = (url: string) => Promise<{ ok: boolean; status: number; json: () => Promise<any> }>;
+
+/**
+ * Fetch rows with date >= fromDate (inclusive), paginating until the
+ * source stops returning full pages. Order is date DESC, portid ASC so
+ * pagination is deterministic (default upstream order is not).
+ */
+export async function fetchChokepointRows(
+  fromDate: string,
+  fetchFn: FetchFn = fetch as unknown as FetchFn,
+  pageSize = 5000
+): Promise<ChokepointRow[]> {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) throw new Error(`bad fromDate: ${fromDate}`);
+  const rows: ChokepointRow[] = [];
+  const seen = new Set<string>();
+  for (let offset = 0; ; offset += pageSize) {
+    const params = new URLSearchParams({
+      where: `date >= DATE '${fromDate}'`,
+      outFields: "*",
+      orderByFields: "date DESC, portid ASC",
+      resultRecordCount: String(pageSize),
+      resultOffset: String(offset),
+      maxRecordCountFactor: "5",
+      f: "json"
+    });
+    const res = await fetchFn(`${PORTWATCH_QUERY_URL}?${params}`);
+    if (!res.ok) throw new Error(`PortWatch HTTP ${res.status}`);
+    const data = await res.json();
+    if (data?.error) throw new Error(`PortWatch error: ${JSON.stringify(data.error)}`);
+    const features: any[] = data?.features ?? [];
+    for (const feature of features) {
+      const row = parseFeature(feature.attributes ?? {});
+      const key = `${row.portid}|${row.date}`;
+      if (seen.has(key)) continue; // pagination overlap / upstream duplicates
+      seen.add(key);
+      rows.push(row);
+    }
+    if (features.length < pageSize) break;
+  }
+  return rows;
+}
+
+// ---------------------------------------------------------------------------
+// Freshness: PortWatch publishes Tuesdays ~09:00 ET with data through the
+// preceding Sunday, so a healthy latest date lags 3-9 days depending on
+// the weekday. Judge missed releases, not a fixed lag threshold.
+// ---------------------------------------------------------------------------
+
+export type FreshnessStatus = "CURRENT" | "SOURCE_NOT_UPDATED" | "STALE_UNKNOWN" | "NO_DATA";
+
+export interface Freshness {
+  status: FreshnessStatus;
+  latestDate: string | null;
+  lagDays: number | null;
+  expectedLatestDate: string;
+}
+
+function toUtcDate(iso: string): Date {
+  return new Date(`${iso}T00:00:00Z`);
+}
+
+function toIso(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function addDays(iso: string, days: number): string {
+  const d = toUtcDate(iso);
+  d.setUTCDate(d.getUTCDate() + days);
+  return toIso(d);
+}
+
+/** Latest data date the most recent Tuesday release should contain. */
+export function expectedLatestDate(now: Date): string {
+  const cursor = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  // Release happens Tuesday ~14:00 UTC (09:00 ET, DST ignored; the
+  // Wednesday ingest slot keeps a full day of margin either way).
+  const releasePassedToday =
+    cursor.getUTCDay() !== 2 || now.getUTCHours() >= 14;
+  while (cursor.getUTCDay() !== 2 || !releasePassedToday) {
+    cursor.setUTCDate(cursor.getUTCDate() - 1);
+    if (cursor.getUTCDay() === 2) break;
+  }
+  // Tuesday release carries data through the preceding Sunday.
+  cursor.setUTCDate(cursor.getUTCDate() - 2);
+  return toIso(cursor);
+}
+
+export function assessFreshness(latestDate: string | null, now: Date): Freshness {
+  const expected = expectedLatestDate(now);
+  if (!latestDate) {
+    return { status: "NO_DATA", latestDate: null, lagDays: null, expectedLatestDate: expected };
+  }
+  const lagDays = Math.round((toUtcDate(toIso(now)).getTime() - toUtcDate(latestDate).getTime()) / 86400000);
+  if (latestDate >= expected) {
+    return { status: "CURRENT", latestDate, lagDays, expectedLatestDate: expected };
+  }
+  if (latestDate >= addDays(expected, -7)) {
+    return { status: "SOURCE_NOT_UPDATED", latestDate, lagDays, expectedLatestDate: expected };
+  }
+  return { status: "STALE_UNKNOWN", latestDate, lagDays, expectedLatestDate: expected };
+}
+
+// ---------------------------------------------------------------------------
+// Summary statistics over stored rows (evidence presentation only)
+// ---------------------------------------------------------------------------
+
+export interface WindowStat {
+  days: number;
+  observedDays: number;
+  coverage: number; // observedDays / days, 0..1
+  meanNTotal: number | null;
+  meanCapacity: number | null;
+}
+
+function windowStat(rows: ChokepointRow[], endDate: string, days: number): WindowStat {
+  const start = addDays(endDate, -(days - 1));
+  const inWindow = rows.filter((r) => r.date >= start && r.date <= endDate);
+  const mean = (pick: (r: ChokepointRow) => number) =>
+    inWindow.length === 0 ? null : inWindow.reduce((s, r) => s + pick(r), 0) / inWindow.length;
+  return {
+    days,
+    observedDays: inWindow.length,
+    coverage: inWindow.length / days,
+    meanNTotal: mean((r) => r.n_total),
+    meanCapacity: mean((r) => r.capacity)
+  };
+}
+
+function pctChange(current: number | null, base: number | null): number | null {
+  if (current === null || base === null || base === 0) return null;
+  return ((current - base) / base) * 100;
+}
+
+export interface ChokepointSummary {
+  portid: string;
+  portname: string;
+  segments: Segment[];
+  evidenceStatus: FreshnessStatus;
+  freshness: Freshness;
+  last7: WindowStat;
+  last28: WindowStat;
+  prior28: WindowStat;
+  yearAgo28: WindowStat;
+  changeVsPrior28Pct: { nTotal: number | null; capacity: number | null };
+  changeVsYearAgoPct: { nTotal: number | null; capacity: number | null };
+  vesselSplit28: Record<string, number | null>;
+  warnings: string[];
+}
+
+export function summarizeChokepoint(
+  portid: string,
+  rows: ChokepointRow[],
+  now: Date
+): ChokepointSummary {
+  const meta = META_BY_ID.get(portid);
+  if (!meta) throw new Error(`unknown portid: ${portid}`);
+  const sorted = [...rows].filter((r) => r.portid === portid).sort((a, b) => a.date.localeCompare(b.date));
+  const latest = sorted.length ? sorted[sorted.length - 1].date : null;
+  const freshness = assessFreshness(latest, now);
+  const anchor = latest ?? toIso(now);
+
+  const last7 = windowStat(sorted, anchor, 7);
+  const last28 = windowStat(sorted, anchor, 28);
+  const prior28 = windowStat(sorted, addDays(anchor, -28), 28);
+  const yearAgo28 = windowStat(sorted, addDays(anchor, -364), 28);
+
+  // Changes are UNKNOWN (null) when either window is mostly missing:
+  // a mean over a handful of days is not evidence.
+  const usable = (w: WindowStat) => w.coverage >= 0.75;
+  const change = (base: WindowStat) => ({
+    nTotal: usable(last28) && usable(base) ? pctChange(last28.meanNTotal, base.meanNTotal) : null,
+    capacity: usable(last28) && usable(base) ? pctChange(last28.meanCapacity, base.meanCapacity) : null
+  });
+
+  const splitStart = addDays(anchor, -27);
+  const splitRows = sorted.filter((r) => r.date >= splitStart && r.date <= anchor);
+  const splitTotal = splitRows.reduce((s, r) => s + r.n_total, 0);
+  const share = (pick: (r: ChokepointRow) => number) =>
+    splitRows.length === 0 || splitTotal === 0
+      ? null
+      : splitRows.reduce((s, r) => s + pick(r), 0) / splitTotal;
+  const vesselSplit28 = {
+    container: share((r) => r.n_container),
+    dry_bulk: share((r) => r.n_dry_bulk),
+    general_cargo: share((r) => r.n_general_cargo),
+    roro: share((r) => r.n_roro),
+    tanker: share((r) => r.n_tanker)
+  };
+
+  const warnings: string[] = [
+    "Observed transits from satellite AIS; capacity is a draft-change estimate. Use relative changes and 7/28-day means, not single-day absolutes."
+  ];
+  if (meta.aisBlindSpotRisk) {
+    warnings.push(
+      "AIS blind-spot risk area: a drop may reflect AIS shutdown / GPS interference, not only fewer ships. Do not attribute to closure without corroboration."
+    );
+  }
+  const breakDate = COVERAGE_BREAKS[portid];
+  if (breakDate && addDays(anchor, -364 - 27) < breakDate && anchor >= breakDate) {
+    warnings.push(
+      `Coverage break around ${breakDate}: year-ago comparison may cross a receiver-coverage change and show a false jump.`
+    );
+  }
+  if (freshness.status === "SOURCE_NOT_UPDATED") {
+    warnings.push("Latest release has not arrived yet; figures are one publication cycle old.");
+  }
+  if (freshness.status === "STALE_UNKNOWN" || freshness.status === "NO_DATA") {
+    warnings.push("Data is stale or missing: treat as UNKNOWN evidence, do not infer current conditions.");
+  }
+
+  return {
+    portid,
+    portname: meta.portname,
+    segments: meta.segments,
+    evidenceStatus: freshness.status,
+    freshness,
+    last7,
+    last28,
+    prior28,
+    yearAgo28,
+    changeVsPrior28Pct: change(prior28),
+    changeVsYearAgoPct: change(yearAgo28),
+    vesselSplit28,
+    warnings
+  };
+}
+
+export function resolvePortids(portid?: string, segment?: Segment): string[] {
+  if (portid) {
+    if (!META_BY_ID.has(portid)) throw new Error(`unknown portid: ${portid}`);
+    return [portid];
+  }
+  if (segment) return CHOKEPOINTS.filter((c) => c.segments.includes(segment)).map((c) => c.portid);
+  // Default: the systemically watched set, not all 28.
+  return ["chokepoint1", "chokepoint4", "chokepoint7", "chokepoint2", "chokepoint6", "chokepoint5"];
+}
+
+// ---------------------------------------------------------------------------
+// D1 ingest + read (db is the D1 binding; typed loosely like the server)
+// ---------------------------------------------------------------------------
+
+const VALUE_COLUMNS = NUMERIC_FIELDS.join(", ");
+
+function sameValues(a: ChokepointRow, b: Record<string, unknown>): boolean {
+  return NUMERIC_FIELDS.every((f) => a[f] === b[f]) && a.portname === b.portname;
+}
+
+export interface IngestResult {
+  runId: string;
+  rowsFetched: number;
+  rowsChanged: number;
+  sourceLatestDate: string | null;
+}
+
+/**
+ * Idempotent ingest: re-running the same fetch changes nothing.
+ * History rows are written only for new/revised observations, so the
+ * vintage available at any past time stays replayable.
+ */
+export async function ingestRows(
+  db: any,
+  rows: ChokepointRow[],
+  runId: string,
+  now: Date
+): Promise<IngestResult> {
+  const nowIso = now.toISOString();
+  const sourceLatestDate = rows.length ? rows.map((r) => r.date).sort().at(-1)! : null;
+  await db
+    .prepare(
+      `INSERT INTO portwatch_ingest_runs (run_id, started_at, status, source_latest_date, rows_fetched)
+       VALUES (?, ?, 'running', ?, ?)
+       ON CONFLICT(run_id) DO UPDATE SET started_at = excluded.started_at, status = 'running',
+         source_latest_date = excluded.source_latest_date, rows_fetched = excluded.rows_fetched, error = NULL`
+    )
+    .bind(runId, nowIso, sourceLatestDate, rows.length)
+    .run();
+
+  try {
+    const minDate = rows.length ? rows.map((r) => r.date).sort()[0] : null;
+    const existing = new Map<string, Record<string, unknown>>();
+    if (minDate) {
+      const found = await db
+        .prepare(`SELECT portid, date, portname, ${VALUE_COLUMNS} FROM portwatch_chokepoint_daily WHERE date >= ?`)
+        .bind(minDate)
+        .all();
+      for (const row of found.results ?? []) existing.set(`${row.portid}|${row.date}`, row);
+    }
+
+    const statements: any[] = [];
+    let rowsChanged = 0;
+    for (const row of rows) {
+      const prev = existing.get(`${row.portid}|${row.date}`);
+      const changeType = !prev ? "new" : sameValues(row, prev) ? null : "revised";
+      const values = NUMERIC_FIELDS.map((f) => row[f]);
+      if (changeType) {
+        rowsChanged += 1;
+        statements.push(
+          db
+            .prepare(
+              `INSERT OR IGNORE INTO portwatch_chokepoint_history
+               (portid, date, run_id, observed_at, change_type, portname, ${VALUE_COLUMNS})
+               VALUES (?, ?, ?, ?, ?, ?, ${NUMERIC_FIELDS.map(() => "?").join(", ")})`
+            )
+            .bind(row.portid, row.date, runId, nowIso, changeType, row.portname, ...values)
+        );
+      }
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO portwatch_chokepoint_daily
+             (portid, date, portname, ${VALUE_COLUMNS}, first_seen_at, fetched_at, source_run_id)
+             VALUES (?, ?, ?, ${NUMERIC_FIELDS.map(() => "?").join(", ")}, ?, ?, ?)
+             ON CONFLICT(portid, date) DO UPDATE SET
+               portname = excluded.portname,
+               ${NUMERIC_FIELDS.map((f) => `${f} = excluded.${f}`).join(", ")},
+               fetched_at = excluded.fetched_at,
+               source_run_id = excluded.source_run_id`
+          )
+          .bind(row.portid, row.date, row.portname, ...values, nowIso, nowIso, runId)
+      );
+    }
+
+    // Chunked batches: a mid-run failure leaves status='running' and the
+    // next run re-applies idempotently; latest values are never half a row.
+    for (let i = 0; i < statements.length; i += 50) {
+      await db.batch(statements.slice(i, i + 50));
+    }
+
+    await db
+      .prepare(
+        `UPDATE portwatch_ingest_runs
+         SET status = 'completed', finished_at = ?, rows_changed = ? WHERE run_id = ?`
+      )
+      .bind(new Date().toISOString(), rowsChanged, runId)
+      .run();
+    return { runId, rowsFetched: rows.length, rowsChanged, sourceLatestDate };
+  } catch (error) {
+    await db
+      .prepare(
+        `UPDATE portwatch_ingest_runs SET status = 'failed', finished_at = ?, error = ? WHERE run_id = ?`
+      )
+      .bind(new Date().toISOString(), error instanceof Error ? error.message : String(error), runId)
+      .run()
+      .catch(() => undefined);
+    throw error;
+  }
+}
+
+/** Weekly incremental ingest: re-fetch 60 days to absorb revisions. */
+export async function ingestPortWatch(db: any, now: Date = new Date()): Promise<IngestResult> {
+  const fromDate = addDays(toIso(now), -60);
+  const rows = await fetchChokepointRows(fromDate);
+  if (rows.length === 0) throw new Error("PortWatch returned no rows; keeping previous data");
+  const runId = `pw-${now.toISOString().slice(0, 10)}-${now.getTime()}`;
+  return ingestRows(db, rows, runId, now);
+}
+
+export async function getChokepointStatus(
+  db: any,
+  options: { portid?: string; segment?: Segment } = {},
+  now: Date = new Date()
+) {
+  const portids = resolvePortids(options.portid, options.segment);
+  const table = await db
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'portwatch_chokepoint_daily' LIMIT 1`)
+    .first();
+  if (!table) {
+    return {
+      evidence_status: "UNKNOWN",
+      reason: "portwatch_chokepoint_daily is not installed; run portwatch_chokepoint_v01.sql and a backfill first",
+      citation: PORTWATCH_CITATION
+    };
+  }
+  const since = addDays(toIso(now), -400);
+  const placeholders = portids.map(() => "?").join(", ");
+  const found = await db
+    .prepare(
+      `SELECT portid, date, portname, ${VALUE_COLUMNS} FROM portwatch_chokepoint_daily
+       WHERE portid IN (${placeholders}) AND date >= ? ORDER BY portid, date`
+    )
+    .bind(...portids, since)
+    .all();
+  const rows = (found.results ?? []) as ChokepointRow[];
+  const summaries = portids.map((id) => summarizeChokepoint(id, rows, now));
+  return {
+    evidence_status: summaries.every((s) => s.evidenceStatus === "CURRENT")
+      ? "CURRENT"
+      : summaries.some((s) => s.evidenceStatus === "STALE_UNKNOWN" || s.evidenceStatus === "NO_DATA")
+        ? "UNKNOWN"
+        : "SOURCE_NOT_UPDATED",
+    scope_note:
+      "Evidence layer only; not an input to cycle scoring. Do not sum transits across chokepoints: the same ship passing Suez and Bab el-Mandeb is one voyage, not two independent volumes.",
+    citation: PORTWATCH_CITATION,
+    chokepoints: summaries
+  };
+}
