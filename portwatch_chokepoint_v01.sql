@@ -20,7 +20,10 @@ CREATE TABLE IF NOT EXISTS portwatch_ingest_runs (
   warnings TEXT,
   -- When the source data was collected (backfill file generation);
   -- visibility uses import-time published_at, never this.
-  collected_at TEXT
+  collected_at TEXT,
+  -- Earliest observation date this run fetched; with source_latest_date
+  -- it bounds the run's coverage for stale-snapshot rejection.
+  fetch_from_date TEXT
 );
 
 -- Latest known value per (portid, date). Upserted on every ingest;

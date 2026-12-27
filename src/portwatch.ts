@@ -437,12 +437,15 @@ export interface IngestResult {
 }
 
 async function createRun(db: any, runId: string, now: Date): Promise<void> {
+  // A completed run is never reset: reusing its id must not unpublish or
+  // reopen it for staged writes. Only a failed run may be retried.
   await db
     .prepare(
       `INSERT INTO portwatch_ingest_runs (run_id, started_at, status)
        VALUES (?, ?, 'running')
        ON CONFLICT(run_id) DO UPDATE SET started_at = excluded.started_at, status = 'running',
-         finished_at = NULL, published_at = NULL, error = NULL`
+         finished_at = NULL, published_at = NULL, error = NULL
+       WHERE portwatch_ingest_runs.status = 'failed'`
     )
     .bind(runId, now.toISOString())
     .run();
@@ -468,9 +471,9 @@ async function failRun(
 
 /** Latest published history row per (portid, date) at or before asOf. */
 function publishedLatestSql(extraWhere: string): string {
-  return `SELECT portid, date, portname, ${VALUE_COLUMNS}, run_id, observed_at, change_type, published_at
+  return `SELECT portid, date, portname, ${VALUE_COLUMNS}, run_id, observed_at, change_type, published_at, run_collected_at
     FROM (
-      SELECT h.*, r.published_at,
+      SELECT h.*, r.published_at, r.collected_at AS run_collected_at,
              ROW_NUMBER() OVER (
                PARTITION BY h.portid, h.date
                ORDER BY r.published_at DESC, h.run_id DESC
@@ -493,18 +496,29 @@ export async function ingestRows(
   rows: ChokepointRow[],
   runId: string,
   now: Date,
-  clock: () => Date = () => new Date()
+  clock: () => Date = () => new Date(),
+  coverage?: { collectedAt: Date; fetchFromDate: string }
 ): Promise<IngestResult> {
   const nowIso = now.toISOString();
+  const collectedIso = (coverage?.collectedAt ?? now).toISOString();
   const sourceLatestDate = rows.length ? rows.map((r) => r.date).sort().at(-1)! : null;
   const warnings = rows.flatMap((r) => rowWarnings(r).map((w) => `${r.portid} ${r.date}: ${w}`));
   await createRun(db, runId, now);
   try {
+    const runState = await db
+      .prepare(`SELECT status FROM portwatch_ingest_runs WHERE run_id = ?`)
+      .bind(runId)
+      .first();
+    if (runState?.status === "completed") {
+      throw new Error(`run ${runId} already published; refusing to append history`);
+    }
     await db
       .prepare(
-        `UPDATE portwatch_ingest_runs SET source_latest_date = ?, rows_fetched = ? WHERE run_id = ?`
+        `UPDATE portwatch_ingest_runs
+         SET source_latest_date = ?, rows_fetched = ?, collected_at = ?, fetch_from_date = ?
+         WHERE run_id = ?`
       )
-      .bind(sourceLatestDate, rows.length, runId)
+      .bind(sourceLatestDate, rows.length, collectedIso, coverage?.fetchFromDate ?? null, runId)
       .run();
 
     const minDate = rows.length ? rows.map((r) => r.date).sort()[0] : null;
@@ -517,11 +531,20 @@ export async function ingestRows(
       for (const row of found.results ?? []) baseline.set(`${row.portid}|${row.date}`, row);
     }
 
+    // Stale-snapshot rejection: a snapshot collected earlier than the
+    // published baseline for a key must not roll that key back.
+    // Missing keys still fill in.
     const historyStatements: any[] = [];
     const dailyStatements: any[] = [];
     let rowsChanged = 0;
+    let rowsSkippedStale = 0;
     for (const row of rows) {
       const prev = baseline.get(`${row.portid}|${row.date}`);
+      const prevCollected = prev?.run_collected_at as string | undefined;
+      if (prev && prevCollected && collectedIso < prevCollected) {
+        rowsSkippedStale += 1;
+        continue;
+      }
       const changeType = !prev ? "new" : sameValues(row, prev) ? null : "revised";
       const values = NUMERIC_FIELDS.map((f) => row[f]);
       if (changeType) {
@@ -555,6 +578,9 @@ export async function ingestRows(
     // Stage (invisible), then publish with one atomic UPDATE.
     for (let i = 0; i < historyStatements.length; i += 50) {
       await db.batch(historyStatements.slice(i, i + 50));
+    }
+    if (rowsSkippedStale > 0) {
+      warnings.push(`skipped ${rowsSkippedStale} stale-snapshot rows collected at ${collectedIso}`);
     }
     const publishedAt = clock().toISOString();
     await db
@@ -601,9 +627,10 @@ export async function ingestPortWatch(
 ): Promise<IngestResult> {
   const runId = `pw-${now.toISOString().slice(0, 10)}-${now.getTime()}`;
   await createRun(db, runId, now);
+  const fetchFromDate = addDays(toIso(now), -60);
   let rows: ChokepointRow[];
   try {
-    rows = await fetchChokepointRows(addDays(toIso(now), -60), fetchFn);
+    rows = await fetchChokepointRows(fetchFromDate, fetchFn);
     if (rows.length === 0) throw new Error("PortWatch returned no rows; keeping previous data");
   } catch (error) {
     await failRun(db, runId, "fetch", error, clock);
@@ -611,7 +638,7 @@ export async function ingestPortWatch(
   }
   // ingestRows reuses the same run row (createRun upserts it back to
   // running) and records its own failures.
-  return ingestRows(db, rows, runId, now, clock);
+  return ingestRows(db, rows, runId, now, clock, { collectedAt: clock(), fetchFromDate });
 }
 
 export interface HistoryRow extends ChokepointRow {

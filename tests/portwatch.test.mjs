@@ -381,3 +381,63 @@ test("delayed backfill import is invisible before import time", async () => {
   assert.equal(run2.published_at, run.published_at);
   assert.equal(db.raw.prepare("SELECT COUNT(*) AS n FROM portwatch_chokepoint_history").get().n, 1);
 });
+
+test("late-imported stale snapshot cannot roll back newer revision", async () => {
+  const { buildBackfillSql } = await import("../scripts/portwatch_backfill.mjs");
+  const db = await sqliteDb();
+  // C collected 14:13 with revised 70, imported first.
+  db.raw.exec(buildBackfillSql([row("2026-12-20", 70)], "run-c", "2026-12-27T06:13:00.000Z", "2026-12-14"));
+  // D collected 14:12 with old 50, imported later: must be rejected for
+  // the overlapping key, but its missing key (12-19) may fill in.
+  db.raw.exec(
+    buildBackfillSql([row("2026-12-20", 50), row("2026-12-19", 50)], "run-d", "2026-12-27T06:12:00.000Z", "2026-12-14")
+  );
+  const status = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date());
+  assert.equal(status.chokepoints[0].last7.meanNTotal, 60); // (70+50)/2, not rolled back to 50/50
+  const daily = db.raw
+    .prepare("SELECT n_total FROM portwatch_chokepoint_daily WHERE portid='chokepoint1' AND date='2026-12-20'")
+    .get();
+  assert.equal(daily.n_total, 70);
+  // A genuinely newer revision still wins.
+  db.raw.exec(buildBackfillSql([row("2026-12-20", 80)], "run-e", "2026-12-27T06:20:00.000Z", "2026-12-14"));
+  const after = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date());
+  assert.equal(after.chokepoints[0].last7.meanNTotal, 65); // (80+50)/2
+});
+
+test("replaying a completed zero-change file appends no history", async () => {
+  const { buildBackfillSql } = await import("../scripts/portwatch_backfill.mjs");
+  const db = await sqliteDb();
+  db.raw.exec(buildBackfillSql([row("2026-12-20", 40)], "run-a", "2026-12-27T06:00:00.000Z", "2026-12-14"));
+  const sqlB = buildBackfillSql([row("2026-12-20", 40)], "run-b", "2026-12-27T06:01:00.000Z", "2026-12-14");
+  db.raw.exec(sqlB); // zero change
+  db.raw.exec(buildBackfillSql([row("2026-12-20", 70)], "run-c", "2026-12-27T06:02:00.000Z", "2026-12-14"));
+  const before = db.raw.prepare("SELECT COUNT(*) AS n FROM portwatch_chokepoint_history").get().n;
+  db.raw.exec(sqlB); // replay completed B
+  const after = db.raw.prepare("SELECT COUNT(*) AS n FROM portwatch_chokepoint_history").get().n;
+  assert.equal(after, before);
+  const b = db.raw.prepare("SELECT rows_changed FROM portwatch_ingest_runs WHERE run_id='run-b'").get();
+  assert.equal(b.rows_changed, 0);
+  const status = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date());
+  assert.equal(status.chokepoints[0].last7.meanNTotal, 70);
+});
+
+test("worker ingest rejects stale snapshot and completed run reuse", async () => {
+  const db = await sqliteDb();
+  const clock = (iso) => () => new Date(iso);
+  await ingestRows(db, [row("2026-12-20", 70)], "w-new", new Date("2026-12-27T06:14:00Z"), clock("2026-12-27T06:14:30Z"), {
+    collectedAt: new Date("2026-12-27T06:13:00Z"),
+    fetchFromDate: "2026-12-14"
+  });
+  const stale = await ingestRows(db, [row("2026-12-20", 50)], "w-old", new Date("2026-12-27T06:16:00Z"), clock("2026-12-27T06:16:30Z"), {
+    collectedAt: new Date("2026-12-27T06:12:00Z"),
+    fetchFromDate: "2026-12-14"
+  });
+  assert.equal(stale.rowsChanged, 0);
+  assert.match(stale.warnings.join(" "), /stale-snapshot/);
+  const status = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date("2026-12-27T07:00:00Z"));
+  assert.equal(status.chokepoints[0].last7.meanNTotal, 70);
+  await assert.rejects(
+    ingestRows(db, [row("2026-12-20", 99)], "w-new", new Date("2026-12-27T06:20:00Z"), clock("2026-12-27T06:20:30Z")),
+    /already published/
+  );
+});

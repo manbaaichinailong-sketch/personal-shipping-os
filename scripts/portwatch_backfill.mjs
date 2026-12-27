@@ -105,8 +105,8 @@ const cols = NUMERIC.join(", ");
 const lines = [
   `-- PortWatch backfill collected ${collectedAt}, from ${fromDate}, ${rows.length} rows, latest ${latest}`,
   `-- Source: Kpler; UN Global Platform; IMF PortWatch (portwatch.imf.org)`,
-  `INSERT INTO portwatch_ingest_runs (run_id, started_at, collected_at, status, source_latest_date, rows_fetched, rows_changed)`,
-  `VALUES (${sqlString(runId)}, ${DB_NOW}, ${sqlString(collectedAt)}, 'running', ${sqlString(latest)}, ${rows.length}, 0)`,
+  `INSERT INTO portwatch_ingest_runs (run_id, started_at, collected_at, fetch_from_date, status, source_latest_date, rows_fetched, rows_changed)`,
+  `VALUES (${sqlString(runId)}, ${DB_NOW}, ${sqlString(collectedAt)}, ${sqlString(fromDate)}, 'running', ${sqlString(latest)}, ${rows.length}, 0)`,
   `ON CONFLICT(run_id) DO NOTHING;`
 ];
 const dailyLines = [];
@@ -141,7 +141,10 @@ for (let i = 0; i < rows.length; i += 100) {
       `AND NOT EXISTS (SELECT 1 FROM portwatch_chokepoint_history h2 ` +
       `JOIN portwatch_ingest_runs r2 ON r2.run_id = h2.run_id AND r2.status = 'completed' AND r2.published_at IS NOT NULL ` +
       `WHERE h2.portid = h.portid AND h2.date = h.date ` +
-      `AND (r2.published_at > r.published_at OR (r2.published_at = r.published_at AND h2.run_id > h.run_id))));`
+      `AND (r2.published_at > r.published_at OR (r2.published_at = r.published_at AND h2.run_id > h.run_id))))\n` +
+      `AND NOT EXISTS (SELECT 1 ${publishedJoin}WHERE h.portid = v.portid AND h.date = v.date ` +
+      `AND r.collected_at IS NOT NULL AND r.collected_at > ${sqlString(collectedAt)})\n` +
+      `AND EXISTS (SELECT 1 FROM portwatch_ingest_runs r4 WHERE r4.run_id = ${sqlString(runId)} AND r4.status = 'running');`
   );
   const latestValues = chunk
     .map(
@@ -156,8 +159,7 @@ for (let i = 0; i < rows.length; i += 100) {
       `ON CONFLICT(portid, date) DO UPDATE SET portname = excluded.portname, ` +
       NUMERIC.map((f) => `${f} = excluded.${f}`).join(", ") +
       `, fetched_at = excluded.fetched_at, source_run_id = excluded.source_run_id ` +
-      `WHERE COALESCE((SELECT published_at FROM portwatch_ingest_runs WHERE run_id = portwatch_chokepoint_daily.source_run_id), '') <= ` +
-      `COALESCE((SELECT published_at FROM portwatch_ingest_runs WHERE run_id = excluded.source_run_id), '');`
+      `WHERE COALESCE((SELECT collected_at FROM portwatch_ingest_runs WHERE run_id = portwatch_chokepoint_daily.source_run_id), '') <= ${sqlString(collectedAt)};`
   );
 }
 
