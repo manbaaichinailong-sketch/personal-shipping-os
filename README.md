@@ -216,17 +216,19 @@ npm install
 npm run dev
 ```
 
-### 部署
+### 入口与部署（2026-12-27 收尾确认）
 
-```bash
-npm run deploy
-```
+现役 V2 入口是 `src/server_v221.ts`（2.2.1-alpha，含 JD-aware recruitment validator）。
+`src/server_v2.ts` / `src/server_v21.ts` / `src/server_v22.ts` 为 legacy，仅保留作历史对照，不要再往里加功能。
 
-Worker 配置见：
+| 配置 | 入口 | 用途 |
+|---|---|---|
+| `wrangler.jsonc` | `src/server.ts`（V1） | 现有正式 Worker + 工作日 CDFI cron；`npm run deploy` 部署的是它，不是 V2 |
+| `wrangler.v221.jsonc` | `src/server_v221.ts` | 本地开发（remote D1 binding） |
+| `wrangler.v221.deploy.jsonc` | `src/server_v221.ts` | V2.2.1 Alpha 部署配置（无 remote 标记） |
+| `wrangler.v2.jsonc` / `wrangler.v2.deploy.jsonc` | `src/server_v22.ts`（legacy） | V2.2 历史 Alpha，不要再部署 |
 
-```text
-wrangler.jsonc
-```
+合并到 `main` 只确立代码基线，不等于线上切换。正式切换（入口、MCP 鉴权、D1 视图安装、CDFI cron 去留）需单独决策批准，清单见 `docs/MIGRATION_V2.md` Step 6。
 
 ---
 

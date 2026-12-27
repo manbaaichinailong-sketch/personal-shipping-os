@@ -238,8 +238,8 @@ Segment Cycle
 正式切换时才考虑：
 
 ```text
-src/server_v2.ts -> 正式主服务
-wrangler.v2.jsonc / deploy config -> 合并进正式 wrangler.jsonc
+src/server_v221.ts -> 正式主服务（现役入口，见 Step 6）
+wrangler.v221.deploy.jsonc -> 合并进正式 wrangler.jsonc
 ```
 
 旧 `score_three_career_paths` / `demo_score` / 老 `analyze_dry_bulk_cycle` 建议先标为 Legacy，再决定是否删除。
@@ -252,3 +252,30 @@ wrangler.v2.jsonc / deploy config -> 合并进正式 wrangler.jsonc
 - 重构全部招聘脚本。
 
 分步迁移更容易定位回归问题。
+
+---
+
+## Step 6 — 2026-12-27 合并前收尾（Muse 审查后）
+
+PR #2（周期输入边界护栏）已合并进 V2 分支。PR #1 合入 `main` 只确立代码基线，**不自动切换线上 Worker**。
+
+现役入口与配置：
+
+```text
+现役入口   src/server_v221.ts（2.2.1-alpha，6 个工具，含 JD-aware validator）
+legacy     src/server_v2.ts / src/server_v21.ts / src/server_v22.ts（只作历史对照）
+V1 入口    src/server.ts（wrangler.jsonc，含工作日 CDFI cron，npm run deploy 部署它）
+开发配置   wrangler.v221.jsonc（remote D1 binding）
+Alpha 配置 wrangler.v221.deploy.jsonc（无 remote；本次收尾新增，尚未用它部署）
+legacy 配置 wrangler.v2.jsonc / wrangler.v2.deploy.jsonc（指向 v22，不要再部署）
+```
+
+已验证（2026-12-27）：V2 新文件 tsc strict 0 错误；离线周期护栏测试 7/7；密钥扫描干净。V1 `src/server.ts` 有 7 处既有类型错误（不在 V2 变更内）。
+
+正式切换前必须完成（未完成前不要把 v221 设为正式入口）：
+
+- [ ] MCP `/mcp` 端点加鉴权（当前无任何身份校验，Alpha URL 已写在本文档中）
+- [ ] D1 测试副本安装 `segment_cycle_engine_v02.sql` 视图并冒烟 `recommend_roles`
+- [ ] 锁定 `agents` 依赖版本（package.json 当前为 `*`）
+- [ ] 决定 CDFI 工作日 cron 去留（v221 入口目前只有 fetch，无 scheduled）
+- [ ] 决定正式 Worker 名称与 `wrangler.jsonc` 的最终形态
