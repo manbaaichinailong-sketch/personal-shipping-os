@@ -162,7 +162,7 @@ export async function fetchChokepointRows(
   }
   const rows: ChokepointRow[] = [];
   const seen = new Set<string>();
-  for (let offset = 0; ; offset += pageSize) {
+  for (let offset = 0; ; ) {
     const params = new URLSearchParams({
       where,
       outFields: "*",
@@ -188,6 +188,9 @@ export async function fetchChokepointRows(
     }
     if (features.length === 0) break;
     if (features.length < pageSize && !data?.exceededTransferLimit) break;
+    // Advance by what the server actually returned: it may cap a page
+    // below the requested size, and stepping by pageSize would skip rows.
+    offset += features.length;
     if (offset > expected + pageSize) break; // safety net; count check below decides
   }
   if (rows.length !== expected) {
@@ -408,6 +411,15 @@ export function resolvePortids(portid?: string, segment?: Segment): string[] {
 
 // ---------------------------------------------------------------------------
 // D1 ingest + read (db is the D1 binding; typed loosely like the server)
+//
+// Publish model (review fix 2026-12-27): history is the source of truth,
+// gated by run publication. Ingest stages history rows under a running
+// run; they are invisible to readers until one atomic UPDATE marks the
+// run completed with published_at. A mid-batch failure therefore never
+// pollutes the readable vintage, and the comparison baseline is always
+// the last *published* version, so a retry re-records everything the
+// failed run staged. The daily table is a best-effort cache refreshed
+// after publish; nothing reads it for evidence.
 // ---------------------------------------------------------------------------
 
 const VALUE_COLUMNS = NUMERIC_FIELDS.join(", ");
@@ -421,12 +433,54 @@ export interface IngestResult {
   rowsFetched: number;
   rowsChanged: number;
   sourceLatestDate: string | null;
+  warnings: string[];
+}
+
+async function createRun(db: any, runId: string, now: Date): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO portwatch_ingest_runs (run_id, started_at, status)
+       VALUES (?, ?, 'running')
+       ON CONFLICT(run_id) DO UPDATE SET started_at = excluded.started_at, status = 'running',
+         finished_at = NULL, published_at = NULL, error = NULL`
+    )
+    .bind(runId, now.toISOString())
+    .run();
+}
+
+async function failRun(db: any, runId: string, stage: string, error: unknown): Promise<void> {
+  const message = error instanceof Error ? error.message : String(error);
+  await db
+    .prepare(
+      `UPDATE portwatch_ingest_runs SET status = 'failed', finished_at = ?, error = ?
+       WHERE run_id = ? AND status = 'running'`
+    )
+    .bind(new Date().toISOString(), `${stage}: ${message}`, runId)
+    .run()
+    .catch(() => undefined);
+}
+
+/** Latest published history row per (portid, date) at or before asOf. */
+function publishedLatestSql(extraWhere: string): string {
+  return `SELECT portid, date, portname, ${VALUE_COLUMNS}, run_id, observed_at, change_type, published_at
+    FROM (
+      SELECT h.*, r.published_at,
+             ROW_NUMBER() OVER (
+               PARTITION BY h.portid, h.date
+               ORDER BY r.published_at DESC, h.run_id DESC
+             ) AS rn
+      FROM portwatch_chokepoint_history h
+      JOIN portwatch_ingest_runs r
+        ON r.run_id = h.run_id AND r.status = 'completed' AND r.published_at IS NOT NULL
+      ${extraWhere}
+    ) WHERE rn = 1`;
 }
 
 /**
- * Idempotent ingest: re-running the same fetch changes nothing.
- * History rows are written only for new/revised observations, so the
- * vintage available at any past time stays replayable.
+ * Stage + publish one fetched batch. Idempotent: re-running the same
+ * fetch after a successful publish changes nothing; re-running after a
+ * failed attempt records the full change set against the last published
+ * baseline.
  */
 export async function ingestRows(
   db: any,
@@ -436,36 +490,36 @@ export async function ingestRows(
 ): Promise<IngestResult> {
   const nowIso = now.toISOString();
   const sourceLatestDate = rows.length ? rows.map((r) => r.date).sort().at(-1)! : null;
-  await db
-    .prepare(
-      `INSERT INTO portwatch_ingest_runs (run_id, started_at, status, source_latest_date, rows_fetched)
-       VALUES (?, ?, 'running', ?, ?)
-       ON CONFLICT(run_id) DO UPDATE SET started_at = excluded.started_at, status = 'running',
-         source_latest_date = excluded.source_latest_date, rows_fetched = excluded.rows_fetched, error = NULL`
-    )
-    .bind(runId, nowIso, sourceLatestDate, rows.length)
-    .run();
-
+  const warnings = rows.flatMap((r) => rowWarnings(r).map((w) => `${r.portid} ${r.date}: ${w}`));
+  await createRun(db, runId, now);
   try {
+    await db
+      .prepare(
+        `UPDATE portwatch_ingest_runs SET source_latest_date = ?, rows_fetched = ? WHERE run_id = ?`
+      )
+      .bind(sourceLatestDate, rows.length, runId)
+      .run();
+
     const minDate = rows.length ? rows.map((r) => r.date).sort()[0] : null;
-    const existing = new Map<string, Record<string, unknown>>();
+    const baseline = new Map<string, Record<string, unknown>>();
     if (minDate) {
       const found = await db
-        .prepare(`SELECT portid, date, portname, ${VALUE_COLUMNS} FROM portwatch_chokepoint_daily WHERE date >= ?`)
+        .prepare(publishedLatestSql(`WHERE h.date >= ?`))
         .bind(minDate)
         .all();
-      for (const row of found.results ?? []) existing.set(`${row.portid}|${row.date}`, row);
+      for (const row of found.results ?? []) baseline.set(`${row.portid}|${row.date}`, row);
     }
 
-    const statements: any[] = [];
+    const historyStatements: any[] = [];
+    const dailyStatements: any[] = [];
     let rowsChanged = 0;
     for (const row of rows) {
-      const prev = existing.get(`${row.portid}|${row.date}`);
+      const prev = baseline.get(`${row.portid}|${row.date}`);
       const changeType = !prev ? "new" : sameValues(row, prev) ? null : "revised";
       const values = NUMERIC_FIELDS.map((f) => row[f]);
       if (changeType) {
         rowsChanged += 1;
-        statements.push(
+        historyStatements.push(
           db
             .prepare(
               `INSERT OR IGNORE INTO portwatch_chokepoint_history
@@ -475,7 +529,7 @@ export async function ingestRows(
             .bind(row.portid, row.date, runId, nowIso, changeType, row.portname, ...values)
         );
       }
-      statements.push(
+      dailyStatements.push(
         db
           .prepare(
             `INSERT INTO portwatch_chokepoint_daily
@@ -491,38 +545,64 @@ export async function ingestRows(
       );
     }
 
-    // Chunked batches: a mid-run failure leaves status='running' and the
-    // next run re-applies idempotently; latest values are never half a row.
-    for (let i = 0; i < statements.length; i += 50) {
-      await db.batch(statements.slice(i, i + 50));
+    // Stage (invisible), then publish with one atomic UPDATE.
+    for (let i = 0; i < historyStatements.length; i += 50) {
+      await db.batch(historyStatements.slice(i, i + 50));
     }
-
+    const publishedAt = new Date().toISOString();
     await db
       .prepare(
         `UPDATE portwatch_ingest_runs
-         SET status = 'completed', finished_at = ?, rows_changed = ? WHERE run_id = ?`
+         SET status = 'completed', finished_at = ?, published_at = ?, rows_changed = ?, warnings = ?
+         WHERE run_id = ?`
       )
-      .bind(new Date().toISOString(), rowsChanged, runId)
+      .bind(
+        publishedAt,
+        publishedAt,
+        rowsChanged,
+        warnings.length ? warnings.slice(0, 20).join("; ") : null,
+        runId
+      )
       .run();
-    return { runId, rowsFetched: rows.length, rowsChanged, sourceLatestDate };
+
+    // Cache refresh after publish; failure here cannot corrupt evidence.
+    try {
+      for (let i = 0; i < dailyStatements.length; i += 50) {
+        await db.batch(dailyStatements.slice(i, i + 50));
+      }
+    } catch (cacheError) {
+      console.error("PortWatch daily cache refresh failed (evidence already published)", cacheError);
+    }
+    return { runId, rowsFetched: rows.length, rowsChanged, sourceLatestDate, warnings };
   } catch (error) {
-    await db
-      .prepare(
-        `UPDATE portwatch_ingest_runs SET status = 'failed', finished_at = ?, error = ? WHERE run_id = ?`
-      )
-      .bind(new Date().toISOString(), error instanceof Error ? error.message : String(error), runId)
-      .run()
-      .catch(() => undefined);
+    await failRun(db, runId, "ingest", error);
     throw error;
   }
 }
 
-/** Weekly incremental ingest: re-fetch 60 days to absorb revisions. */
-export async function ingestPortWatch(db: any, now: Date = new Date()): Promise<IngestResult> {
-  const fromDate = addDays(toIso(now), -60);
-  const rows = await fetchChokepointRows(fromDate);
-  if (rows.length === 0) throw new Error("PortWatch returned no rows; keeping previous data");
+/**
+ * Weekly incremental ingest: re-fetch 60 days to absorb revisions.
+ * The run row is created before any network request, so fetch failures
+ * (HTTP, count mismatch, empty) are recorded and visible, never masked
+ * by the previous success.
+ */
+export async function ingestPortWatch(
+  db: any,
+  now: Date = new Date(),
+  fetchFn?: Parameters<typeof fetchChokepointRows>[1]
+): Promise<IngestResult> {
   const runId = `pw-${now.toISOString().slice(0, 10)}-${now.getTime()}`;
+  await createRun(db, runId, now);
+  let rows: ChokepointRow[];
+  try {
+    rows = await fetchChokepointRows(addDays(toIso(now), -60), fetchFn);
+    if (rows.length === 0) throw new Error("PortWatch returned no rows; keeping previous data");
+  } catch (error) {
+    await failRun(db, runId, "fetch", error);
+    throw error;
+  }
+  // ingestRows reuses the same run row (createRun upserts it back to
+  // running) and records its own failures.
   return ingestRows(db, rows, runId, now);
 }
 
@@ -530,21 +610,25 @@ export interface HistoryRow extends ChokepointRow {
   run_id: string;
   observed_at: string;
   change_type: string;
+  published_at?: string | null;
 }
 
 /**
- * Vintage replay: reconstruct what was known at `asOf` from the
- * append-only history. For each (portid, date) the last observation at
- * or before asOf wins; ties break by run_id for determinism. Rows first
- * observed after asOf are absent, exactly as they were then.
+ * Vintage replay: reconstruct what was *published* at `asOf`. Only rows
+ * from runs published at or before asOf count; staged rows from failed
+ * or still-running runs are invisible, exactly as they were then.
  */
 export function replayHistory(history: HistoryRow[], asOf: string): ChokepointRow[] {
   const sorted = [...history]
-    .filter((h) => h.observed_at <= asOf)
-    .sort((a, b) => a.observed_at.localeCompare(b.observed_at) || a.run_id.localeCompare(b.run_id));
+    .filter((h) => h.published_at != null && h.published_at <= asOf)
+    .sort(
+      (a, b) =>
+        (a.published_at as string).localeCompare(b.published_at as string) ||
+        a.run_id.localeCompare(b.run_id)
+    );
   const latest = new Map<string, HistoryRow>();
   for (const h of sorted) latest.set(`${h.portid}|${h.date}`, h);
-  return [...latest.values()].map(({ run_id, observed_at, change_type, ...row }) => row);
+  return [...latest.values()].map(({ run_id, observed_at, change_type, published_at, ...row }) => row);
 }
 
 export async function getChokepointStatus(
@@ -554,49 +638,48 @@ export async function getChokepointStatus(
 ) {
   const portids = resolvePortids(options.portid, options.segment);
   const table = await db
-    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'portwatch_chokepoint_daily' LIMIT 1`)
+    .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'portwatch_chokepoint_history' LIMIT 1`)
     .first();
   if (!table) {
     return {
       evidence_status: "UNKNOWN",
-      reason: "portwatch_chokepoint_daily is not installed; run portwatch_chokepoint_v01.sql and a backfill first",
+      reason: "PortWatch tables are not installed; run portwatch_chokepoint_v01.sql and a backfill first",
       citation: PORTWATCH_CITATION
     };
   }
   const effectiveNow = options.asOf ? new Date(options.asOf) : now;
   if (Number.isNaN(effectiveNow.getTime())) throw new Error(`bad asOf: ${options.asOf}`);
+  const asOfIso = effectiveNow.toISOString();
   const since = addDays(toIso(effectiveNow), -400);
   const placeholders = portids.map(() => "?").join(", ");
-  let rows: ChokepointRow[];
-  if (options.asOf) {
-    const found = await db
-      .prepare(
-        `SELECT portid, date, portname, ${VALUE_COLUMNS}, run_id, observed_at, change_type
-         FROM portwatch_chokepoint_history
-         WHERE portid IN (${placeholders}) AND date >= ? AND observed_at <= ?
-         ORDER BY observed_at, run_id`
+  const found = await db
+    .prepare(
+      publishedLatestSql(
+        `WHERE h.portid IN (${placeholders}) AND h.date >= ? AND r.published_at <= ?`
       )
-      .bind(...portids, since, effectiveNow.toISOString())
-      .all();
-    rows = replayHistory((found.results ?? []) as HistoryRow[], effectiveNow.toISOString());
-  } else {
-    const found = await db
-      .prepare(
-        `SELECT portid, date, portname, ${VALUE_COLUMNS} FROM portwatch_chokepoint_daily
-         WHERE portid IN (${placeholders}) AND date >= ? ORDER BY portid, date`
-      )
-      .bind(...portids, since)
-      .all();
-    rows = (found.results ?? []) as ChokepointRow[];
-  }
+    )
+    .bind(...portids, since, asOfIso)
+    .all();
+  const rows = (found.results ?? []) as ChokepointRow[];
   const summaries = portids.map((id) => summarizeChokepoint(id, rows, effectiveNow));
-  // Ingest health is separate from source freshness: a broken cron must
-  // not hide behind still-current data, and vice versa.
+
+  // Ingest health as it stood at asOf: only runs started by then count,
+  // so a later success never rewrites an earlier failure (or vice versa).
   const lastRun = await db
     .prepare(
-      `SELECT run_id, started_at, finished_at, status, source_latest_date, error
-       FROM portwatch_ingest_runs ORDER BY started_at DESC LIMIT 1`
+      `SELECT run_id, started_at, finished_at, published_at, status, source_latest_date, error
+       FROM portwatch_ingest_runs WHERE started_at <= ? ORDER BY started_at DESC LIMIT 1`
     )
+    .bind(asOfIso)
+    .first()
+    .catch(() => null);
+  const lastSuccess = await db
+    .prepare(
+      `SELECT run_id, published_at, source_latest_date FROM portwatch_ingest_runs
+       WHERE status = 'completed' AND published_at IS NOT NULL AND published_at <= ?
+       ORDER BY published_at DESC LIMIT 1`
+    )
+    .bind(asOfIso)
     .first()
     .catch(() => null);
   const ingestStatus = !lastRun
@@ -621,6 +704,7 @@ export async function getChokepointStatus(
         : "SOURCE_NOT_UPDATED",
     ingest_status: ingestStatus,
     last_ingest_run: lastRun ?? null,
+    last_successful_run: lastSuccess ?? null,
     as_of: options.asOf ?? null,
     scope_note:
       "Evidence layer only; not an input to cycle scoring. Do not sum transits across chokepoints: the same ship passing Suez and Bab el-Mandeb is one voyage, not two independent volumes.",

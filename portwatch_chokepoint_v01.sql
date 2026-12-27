@@ -13,7 +13,11 @@ CREATE TABLE IF NOT EXISTS portwatch_ingest_runs (
   source_latest_date TEXT,
   rows_fetched INTEGER NOT NULL DEFAULT 0,
   rows_changed INTEGER NOT NULL DEFAULT 0,
-  error TEXT
+  error TEXT,
+  -- Set by the single atomic UPDATE that publishes a run. History rows
+  -- are invisible to readers until published_at is set.
+  published_at TEXT,
+  warnings TEXT
 );
 
 -- Latest known value per (portid, date). Upserted on every ingest;

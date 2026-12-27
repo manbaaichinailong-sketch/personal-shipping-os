@@ -8,6 +8,8 @@ import {
   assessFreshness,
   expectedLatestDate,
   fetchChokepointRows,
+  getChokepointStatus,
+  ingestPortWatch,
   ingestRows,
   parseFeature,
   replayHistory,
@@ -90,6 +92,23 @@ test("fetchChokepointRows paginates and deduplicates", async () => {
       ? { ok: true, status: 200, json: async () => ({ count: 99 }) }
       : pages[call2++] ?? page([]);
   await assert.rejects(fetchChokepointRows("2026-12-01", truncated, 2), /pagination incomplete/);
+  // Server caps pages at 1 row although 2 requested: advance by actual
+  // returned count and still read all 3.
+  const allRows = [row("2026-12-20"), row("2026-12-19"), row("2026-12-18")];
+  const capped = async (url) => {
+    if (url.includes("returnCountOnly")) return { ok: true, status: 200, json: async () => ({ count: 3 }) };
+    const offset = Number(new URL(url).searchParams.get("resultOffset"));
+    const slice = allRows.slice(offset, offset + 1);
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        features: slice.map((attributes) => ({ attributes })),
+        exceededTransferLimit: offset + slice.length < allRows.length
+      })
+    };
+  };
+  assert.equal((await fetchChokepointRows("2026-12-01", capped, 2)).length, 3);
 });
 
 test("freshness follows the Tuesday release window, not a fixed lag", () => {
@@ -197,15 +216,104 @@ test("ingest writes history only for new/revised rows and is idempotent", async 
 
 test("replayHistory reconstructs the vintage known at asOf", () => {
   const hist = [
-    { ...row("2026-12-20", 52), run_id: "run-1", observed_at: "2026-12-23T00:00:00Z", change_type: "new" },
-    { ...row("2026-12-20", 40), run_id: "run-2", observed_at: "2026-12-30T00:00:00Z", change_type: "revised" },
-    { ...row("2026-12-21", 55), run_id: "run-2", observed_at: "2026-12-30T00:00:00Z", change_type: "new" }
+    { ...row("2026-12-20", 52), run_id: "run-1", observed_at: "2026-12-23T00:00:00Z", change_type: "new", published_at: "2026-12-23T00:01:00Z" },
+    { ...row("2026-12-20", 40), run_id: "run-2", observed_at: "2026-12-30T00:00:00Z", change_type: "revised", published_at: "2026-12-30T00:01:00Z" },
+    { ...row("2026-12-21", 55), run_id: "run-2", observed_at: "2026-12-30T00:00:00Z", change_type: "new", published_at: "2026-12-30T00:01:00Z" },
+    // Staged by a failed run: never published, must stay invisible.
+    { ...row("2026-12-22", 99), run_id: "run-failed", observed_at: "2026-12-31T00:00:00Z", change_type: "new", published_at: null }
   ];
   const before = replayHistory(hist, "2026-12-29T00:00:00Z");
   assert.equal(before.length, 1);
   assert.equal(before[0].n_total, 52); // pre-revision value, later row absent
   const after = replayHistory(hist, "2027-01-01T00:00:00Z");
-  assert.equal(after.length, 2);
+  assert.equal(after.length, 2); // failed run's staged row excluded
   assert.equal(after.find((r) => r.date === "2026-12-20").n_total, 40);
   assert.equal(replayHistory(hist, "2026-12-01T00:00:00Z").length, 0);
+});
+
+/** Real-SQLite D1 adapter for fault-injection tests. */
+async function sqliteDb() {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { readFileSync } = await import("node:fs");
+  const raw = new DatabaseSync(":memory:");
+  raw.exec(readFileSync(new URL("../portwatch_chokepoint_v01.sql", import.meta.url), "utf8"));
+  const db = {
+    raw,
+    failOnBatch: -1,
+    batchCalls: 0,
+    prepare(sql) {
+      return {
+        sql,
+        bindings: [],
+        bind(...values) { this.bindings = values; return this; },
+        async run() { raw.prepare(sql).run(...this.bindings); return {}; },
+        async all() { return { results: raw.prepare(sql).all(...this.bindings) }; },
+        async first() { return raw.prepare(sql).get(...this.bindings) ?? null; }
+      };
+    },
+    async batch(statements) {
+      db.batchCalls += 1;
+      if (db.batchCalls === db.failOnBatch) throw new Error("injected batch failure");
+      raw.exec("BEGIN");
+      try {
+        for (const st of statements) raw.prepare(st.sql).run(...st.bindings);
+        raw.exec("COMMIT");
+      } catch (e) {
+        raw.exec("ROLLBACK");
+        throw e;
+      }
+      return statements.map(() => ({}));
+    }
+  };
+  return db;
+}
+
+test("failed batch publishes nothing; retry records full history", async () => {
+  const db = await sqliteDb();
+  const rows = series("2026-12-20", 60, 50); // 60 history statements = 2 batches
+  db.failOnBatch = 2;
+  await assert.rejects(ingestRows(db, rows, "run-fail", new Date("2026-12-23T00:00:00Z")), /injected/);
+
+  const during = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date("2026-12-24T00:00:00Z"));
+  assert.equal(during.ingest_status, "FETCH_FAILED");
+  assert.equal(during.chokepoints[0].last28.observedDays, 0); // staged rows invisible
+
+  db.failOnBatch = -1;
+  const retry = await ingestRows(db, rows, "run-retry", new Date("2026-12-25T00:00:00Z"));
+  assert.equal(retry.rowsChanged, 60); // baseline is published-only, nothing lost
+  const published = db.raw
+    .prepare(
+      `SELECT COUNT(*) AS n FROM portwatch_chokepoint_history h
+       JOIN portwatch_ingest_runs r ON r.run_id = h.run_id AND r.status = 'completed'`
+    )
+    .get();
+  assert.equal(published.n, 60);
+
+  const between = await getChokepointStatus(
+    db,
+    { portid: "chokepoint1", asOf: "2026-12-24T00:00:00Z" },
+    new Date("2026-12-26T00:00:00Z")
+  );
+  assert.equal(between.chokepoints[0].last28.observedDays, 0); // no future leakage
+  assert.equal(between.ingest_status, "FETCH_FAILED"); // status as it stood then
+  assert.equal(between.last_ingest_run.run_id, "run-fail");
+
+  const again = await ingestRows(db, rows, "run-again", new Date("2026-12-26T00:00:00Z"));
+  assert.equal(again.rowsChanged, 0);
+});
+
+test("fetch failure is recorded and does not hide behind last success", async () => {
+  const db = await sqliteDb();
+  const okFetch = async (url) =>
+    url.includes("returnCountOnly")
+      ? { ok: true, status: 200, json: async () => ({ count: 1 }) }
+      : { ok: true, status: 200, json: async () => ({ features: [{ attributes: row("2026-12-20", 52) }] }) };
+  await ingestPortWatch(db, new Date("2026-12-23T00:00:00Z"), okFetch);
+  const failFetch = async () => ({ ok: false, status: 503, json: async () => ({}) });
+  await assert.rejects(ingestPortWatch(db, new Date("2026-12-30T00:00:00Z"), failFetch), /503/);
+  const status = await getChokepointStatus(db, { portid: "chokepoint1" }, new Date("2026-12-30T01:00:00Z"));
+  assert.equal(status.ingest_status, "FETCH_FAILED");
+  assert.match(status.last_ingest_run.error, /fetch:/);
+  assert.ok(status.last_successful_run.published_at);
+  assert.equal(status.chokepoints[0].freshness.latestDate, "2026-12-20"); // old data retained
 });

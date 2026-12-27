@@ -620,10 +620,8 @@ export default {
   // Wed 08:00 Beijing = Tue 24:00 UTC, after the Tuesday ET release).
   // This is the only scheduled handler; do not add another entry point.
   async scheduled(controller, env, ctx) {
-    ctx.waitUntil(
-      ingestPortWatch((env as any).shipping_career_history).catch((error) => {
-        console.error("PortWatch ingest failed", error);
-      })
-    );
+    // Propagate failure to the scheduler instead of swallowing it; the
+    // run row already records the failure stage for the status tool.
+    ctx.waitUntil(ingestPortWatch((env as any).shipping_career_history));
   }
 } satisfies ExportedHandler;
