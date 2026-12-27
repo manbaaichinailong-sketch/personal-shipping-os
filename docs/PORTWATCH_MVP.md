@@ -19,7 +19,7 @@
 | `portwatch_chokepoint_v01.sql` | D1 表：latest、append-only 历史版本、ingest runs |
 | `src/portwatch.ts` | 抓取、校验、新鲜度、汇总、ingest、只读查询 |
 | `src/server_v221.ts` | 新增只读工具 `get_chokepoint_status` + 唯一 scheduled handler |
-| `wrangler.v221.deploy.jsonc` | cron `0 0 * * 3`（周三 08:00 北京时间，周二 ET 发布之后） |
+| `wrangler.v221.deploy.jsonc` | cron `0 0 * * WED`（周三 08:00 北京时间，周二 ET 发布之后） |
 | `scripts/portwatch_backfill.mjs` | 生成幂等回填 SQL（默认自 2019-01-01） |
 | `tests/portwatch.test.mjs` | 离线测试：校验、分页去重、新鲜度窗口、汇总、ingest 幂等 |
 
