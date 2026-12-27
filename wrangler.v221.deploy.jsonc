@@ -12,5 +12,10 @@
       "database_name": "shipping-career-history",
       "database_id": "e19bd7b2-c847-4fff-b2cd-f58e3f4f41b1"
     }
-  ]
+  ],
+  "triggers": {
+    "crons": [
+      "0 0 * * 3"
+    ]
+  }
 }
