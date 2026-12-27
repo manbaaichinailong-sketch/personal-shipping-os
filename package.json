@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "whut:jd:autofill": "node scripts/whut_jd_autofill_v01.mjs --apply --limit=30",
+    "whut:jd:backtest": "node scripts/backtest_whut_jd_autofill_v01.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.0.0",

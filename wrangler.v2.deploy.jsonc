@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "personal-shipping-os-v2-alpha",
+  "compatibility_date": "2026-06-11",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "main": "src/server_v22.ts",
+  "d1_databases": [
+    {
+      "binding": "shipping_career_history",
+      "database_name": "shipping-career-history",
+      "database_id": "e19bd7b2-c847-4fff-b2cd-f58e3f4f41b1"
+    }
+  ]
+}

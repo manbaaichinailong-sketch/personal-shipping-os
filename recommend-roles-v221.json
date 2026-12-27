@@ -1,0 +1,20 @@
+{
+  "jsonrpc": "2.0",
+  "id": 221,
+  "method": "tools/call",
+  "params": {
+    "name": "recommend_roles",
+    "arguments": {
+      "job_nature": "shore_based",
+      "limit_per_family": 5
+    },
+    "_meta": {
+      "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+      "io.modelcontextprotocol/clientInfo": {
+        "name": "v221-jd-aware-test",
+        "version": "1.0.0"
+      },
+      "io.modelcontextprotocol/clientCapabilities": {}
+    }
+  }
+}
