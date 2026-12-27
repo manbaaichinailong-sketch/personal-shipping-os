@@ -44,6 +44,10 @@ class CycleGuards(unittest.TestCase):
                 self.assertEqual(row["evidence_gate"], "FAIL_CORE_BLOCKS")
                 self.assertIsNone(row["demand_effective_supply_gap_pp"])
                 self.assertEqual(row["available_block_count"], 2)
+                blocks = self.db.execute(
+                    "SELECT available_block_count FROM v_segment_cycle_blocks_v02"
+                ).fetchone()[0]
+                self.assertEqual(blocks, row["available_block_count"])
 
     def test_orderbook_bounds(self):
         cases = [(11, ">", 2.5, "UNKNOWN"), (12, "<", 2.5, "DISCIPLINED"),

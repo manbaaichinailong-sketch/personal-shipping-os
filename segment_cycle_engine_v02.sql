@@ -57,6 +57,16 @@ FROM segment_cycle_inputs_v01 i;
 
 CREATE VIEW v_segment_cycle_blocks_v02 AS
 SELECT
+  blocks.*,
+  -- Count usable blocks, not merely non-null raw values. Keep this
+  -- definition identical to the summary view's available_block_count.
+  (CASE WHEN blocks.demand_state <> 'UNKNOWN' THEN 1 ELSE 0 END
+   + CASE WHEN blocks.nominal_supply_state <> 'UNKNOWN' THEN 1 ELSE 0 END
+   + CASE WHEN blocks.effective_supply_state <> 'UNKNOWN' THEN 1 ELSE 0 END
+   + CASE WHEN blocks.market_confirmation_state <> 'UNKNOWN' THEN 1 ELSE 0 END
+  ) AS available_block_count
+FROM (
+SELECT
   i.*,
 
   -- -------------------------
@@ -203,31 +213,10 @@ SELECT
   CASE
     WHEN i.segment IN ('dry_bulk','container') THEN 4
     ELSE 4
-  END AS required_block_count,
+  END AS required_block_count
 
-  (
-    CASE
-      WHEN i.segment = 'dry_bulk' AND i.demand_low IS NOT NULL AND i.demand_high IS NOT NULL THEN 1
-      WHEN i.segment = 'container' AND i.observed_demand_growth IS NOT NULL THEN 1
-      ELSE 0
-    END
-    +
-    CASE
-      WHEN i.segment = 'dry_bulk' AND i.orderbook_ratio IS NOT NULL AND i.fleet_growth IS NOT NULL THEN 1
-      WHEN i.segment = 'container' AND i.orderbook_ratio IS NOT NULL THEN 1
-      ELSE 0
-    END
-    +
-    CASE
-      WHEN i.segment = 'dry_bulk' AND i.effective_supply_low IS NOT NULL AND i.effective_supply_high IS NOT NULL THEN 1
-      WHEN i.segment = 'container' AND i.route_normalization_impact IS NOT NULL THEN 1
-      ELSE 0
-    END
-    +
-    CASE WHEN i.freight_snapshot IS NOT NULL THEN 1 ELSE 0 END
-  ) AS available_block_count
-
-FROM v_segment_cycle_bounds_v02 i;
+FROM v_segment_cycle_bounds_v02 i
+) blocks;
 
 -- ------------------------------------------------------------
 -- 2. State machine
