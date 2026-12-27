@@ -615,11 +615,11 @@ export async function ingestRows(
       warnings.push(`skipped ${rowsSkippedStale} stale-snapshot rows collected at ${collectedIso}`);
     }
     const publishedAt = clock().toISOString();
-    await db
+    const publishResult = await db
       .prepare(
         `UPDATE portwatch_ingest_runs
          SET status = 'completed', finished_at = ?, published_at = ?, rows_changed = ?, warnings = ?
-         WHERE run_id = ?`
+         WHERE run_id = ? AND status = 'running'`
       )
       .bind(
         publishedAt,
@@ -629,6 +629,9 @@ export async function ingestRows(
         runId
       )
       .run();
+    if ((publishResult?.meta?.changes ?? 0) !== 1) {
+      throw new Error(`run ${runId} was not running at publish time; refusing to publish`);
+    }
 
     // Cache refresh after publish; failure here cannot corrupt evidence.
     try {
@@ -657,8 +660,16 @@ export async function ingestPortWatch(
   fetchFn?: Parameters<typeof fetchChokepointRows>[1],
   clock: () => Date = () => new Date()
 ): Promise<IngestResult> {
-  const runId = `pw-${now.toISOString().slice(0, 10)}-${now.getTime()}`;
-  await createRun(db, runId, now);
+  let runId = `pw-${now.toISOString().slice(0, 10)}-${now.getTime()}`;
+  if (!(await createRun(db, runId, now))) {
+    // Same-millisecond collision with an existing (possibly sealed) run:
+    // take a fresh id instead of entering its pre-created path and
+    // mixing staged rows. The existing run is left untouched.
+    runId = `${runId}-${Math.random().toString(36).slice(2, 10)}`;
+    if (!(await createRun(db, runId, now))) {
+      throw new Error(`could not allocate a fresh ingest run id near ${now.toISOString()}`);
+    }
+  }
   const fetchFromDate = addDays(toIso(now), -60);
   let rows: ChokepointRow[];
   try {
